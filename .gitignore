@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets
+.env
+
+# Evolution outputs
+examples/*/runs/
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,26 @@
+[project]
+name = "mini-evolve"
+version = "0.1.0"
+description = "Minimal AlphaEvolve-style loop: LLM proposes diffs, evaluator scores, island database keeps the best."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["anthropic>=0.60"]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["examples/*/runs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "B"]
+ignore = ["E401", "E702", "E741"]
