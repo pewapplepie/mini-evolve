@@ -7,8 +7,13 @@ A problem folder needs:
     initial.py   - starting program, with the editable region between
                    '# EVOLVE-BLOCK-START' and '# EVOLVE-BLOCK-END'
     evaluate.py  - defines evaluate(program_path) -> {"score": float, ...}
+                   optional "tasks": {name: value in [0, 1]} for per-task attribution
                    optional quick_check(program_path) -> bool  (cascade stage 1)
     problem.md   - optional plain-English description put in the prompt
+
+Each run writes runs/<time>/ledger.jsonl (one line per evaluated edit: score delta,
+tasks gained and lost, size change, the proposer's stated idea, tokens) and
+lineage.md (the winner's version history), so you can tell real gains from growth.
 """
 import argparse, asyncio, json, math, os, random, re, sys, tempfile, time
 from dataclasses import dataclass, asdict
@@ -111,34 +116,39 @@ class LLM:
         self.client = AsyncAnthropic()
         self.fast, self.strong, self.p_strong = fast, strong, p_strong
 
-    async def propose(self, prompt: str) -> str:
+    async def propose(self, prompt: str) -> tuple[str, dict]:
+        """Returns (response text, {"model", "in_tokens", "out_tokens"})."""
         model = self.strong if random.random() < self.p_strong else self.fast
         msg = await self.client.messages.create(
             model=model, max_tokens=16000, system=SYSTEM,
             messages=[{"role": "user", "content": prompt}])
         if msg.stop_reason == "refusal":
             raise RuntimeError(f"{model} refused the request")
+        usage = {"model": model, "in_tokens": msg.usage.input_tokens,
+                 "out_tokens": msg.usage.output_tokens}
         # current models put a (possibly empty) thinking block before the text
-        return "".join(b.text for b in msg.content if b.type == "text")
+        return "".join(b.text for b in msg.content if b.type == "text"), usage
 
 
 class MockLLM:
     """No API: nudges one numeric literal inside the EVOLVE block.
     Dumb random search, but it exercises the whole pipeline."""
 
-    async def propose(self, prompt: str) -> str:
+    async def propose(self, prompt: str) -> tuple[str, dict]:
+        usage = {"model": "mock", "in_tokens": 0, "out_tokens": 0}
         code = prompt.rsplit("```python\n", 1)[1].split("\n```", 1)[0]
         block = code.split("# EVOLVE-BLOCK-START", 1)[1].split("# EVOLVE-BLOCK-END", 1)[0]
         lines = [l for l in block.splitlines() if re.search(r"\d+\.\d+", l)]
         if not lines:
-            return "no idea"
+            return "no idea", usage
         line = random.choice(lines)
         def nudge(m):
             v = float(m.group()) * random.uniform(0.9, 1.1)
             return f"{v:.4f}"
         new = re.sub(r"\d+\.\d+", nudge, line, count=1)
         await asyncio.sleep(0.01)
-        return f"<<<<<<< SEARCH\n{line}\n=======\n{new}\n>>>>>>> REPLACE"
+        return (f"nudge a constant\n<<<<<<< SEARCH\n{line}\n=======\n{new}\n>>>>>>> REPLACE",
+                usage)
 
 
 def _outside_block(code: str):
@@ -224,7 +234,49 @@ async def evaluate(evaluator: Path, code: str, timeout: float):
     finally:
         os.unlink(path)
 
-# ---------------------------------------------------------------- 5. the async loop
+# ---------------------------------------------------------------- 5. ledger (gain or just growth?)
+
+def block_size(code: str) -> int:
+    """Non-blank lines inside the EVOLVE block: the size we want to stay small."""
+    _, sep, rest = code.partition("# EVOLVE-BLOCK-START")
+    block = rest.partition("# EVOLVE-BLOCK-END")[0] if sep else code
+    return sum(1 for line in block.splitlines() if line.strip())
+
+
+def flips(before: dict, after: dict) -> dict:
+    """Per-task attribution: which tasks an edit fixed and which it broke.
+    A task passes when its value reaches 1."""
+    names = sorted(set(before) | set(after))
+    return {"gained": [t for t in names if after.get(t, 0) >= 1 > before.get(t, 0)],
+            "lost": [t for t in names if before.get(t, 0) >= 1 > after.get(t, 0)]}
+
+
+def idea_of(response: str) -> str:
+    """The proposer's stated idea (text before the first edit), one line."""
+    return " ".join(response.split("<<<<<<< SEARCH", 1)[0].split())[:300]
+
+
+def lineage(db: Database, p: Program) -> list[Program]:
+    """Ancestors of p, root first: the winner's version history."""
+    by_id = {q.id: q for q in db.all}
+    chain = [p]
+    while chain[-1].parent_id is not None:
+        chain.append(by_id[chain[-1].parent_id])
+    return chain[::-1]
+
+
+def lineage_table(chain: list[Program], notes: dict) -> str:
+    rows = ["| id | gen | score | delta | size | gained | lost | idea |",
+            "|---|---|---|---|---|---|---|---|"]
+    for p in chain:
+        n = notes.get(p.id, {})
+        idea = n.get("idea", "initial program")[:80].replace("|", "\\|")
+        rows.append(f"| {p.id} | {p.generation} | {p.score:.4f} | {n.get('delta', 0):+.4f} "
+                    f"| {block_size(p.code)} | {', '.join(n.get('gained', []))} "
+                    f"| {', '.join(n.get('lost', []))} | {idea} |")
+    return "\n".join(rows) + "\n"
+
+# ---------------------------------------------------------------- 6. the async loop
 
 async def main(args):
     pdir = Path(args.problem)
@@ -244,10 +296,17 @@ async def main(args):
         db.add(Program(len(db.all), init_code, m["score"], m, None, i, 0))
     print(f"initial score {m['score']:.4f}")
 
-    stats = {"done": 0, "bad_diff": 0, "dup": 0, "failed": 0, "improved": 0}
+    stats = {"done": 0, "bad_diff": 0, "dup": 0, "failed": 0, "improved": 0,
+             "in_tokens": 0, "out_tokens": 0}
     added = 0
+    notes = {}                                   # program id -> its ledger record
+    ledger = open(out_dir / "ledger.jsonl", "w")
     sem = asyncio.Semaphore(args.workers)
     lock = asyncio.Lock()
+
+    def log(rec):
+        ledger.write(json.dumps(rec) + "\n")
+        ledger.flush()                           # survives a crash mid-run
 
     async def one_step(step):
         nonlocal added
@@ -255,11 +314,13 @@ async def main(args):
             island = step % args.islands
             parent, insp = db.sample(island)
             try:
-                resp = await llm.propose(build_prompt(problem_md, parent, insp))
+                resp, usage = await llm.propose(build_prompt(problem_md, parent, insp))
             except Exception as e:
                 print(f"  llm error: {e}")
                 stats["failed"] += 1
                 return
+            stats["in_tokens"] += usage["in_tokens"]
+            stats["out_tokens"] += usage["out_tokens"]
             child = apply_diffs(parent.code, resp)
             if child is None:
                 stats["bad_diff"] += 1
@@ -270,31 +331,48 @@ async def main(args):
             metrics = await evaluate(evaluator, child, args.timeout)
             async with lock:
                 stats["done"] += 1
+                rec = {"step": step, "parent": parent.id, "island": island,
+                       "idea": idea_of(resp), **usage}
                 if metrics is None:
                     stats["failed"] += 1
                     db.seen_code.add(child)
+                    log({**rec, "status": "failed"})
                     return
                 best_before = db.best().score
                 p = Program(len(db.all), child, metrics["score"], metrics,
                             parent.id, island, parent.generation + 1)
                 db.add(p)
                 added += 1
+                rec = {**rec, "status": "ok", "id": p.id, "gen": p.generation,
+                       "score": p.score, "delta": p.score - parent.score,
+                       **flips(parent.metrics.get("tasks", {}), metrics.get("tasks", {})),
+                       "size": block_size(child),
+                       "size_delta": block_size(child) - block_size(parent.code),
+                       "new_best": p.score > best_before}
+                notes[p.id] = rec
+                log(rec)
                 if p.score > best_before:
                     stats["improved"] += 1
                     print(f"[step {step}] new best {p.score:.4f} "
-                          f"(gen {p.generation}, island {island})")
+                          f"(gen {p.generation}, island {island}, size {rec['size_delta']:+d}"
+                          f", gained {rec['gained']}, lost {rec['lost']})")
                     (out_dir / "best.py").write_text(p.code)
                 if added % args.migrate_every == 0:
                     db.migrate()
 
-    await asyncio.gather(*(one_step(s) for s in range(args.iterations)))
+    try:
+        await asyncio.gather(*(one_step(s) for s in range(args.iterations)))
+    finally:
+        ledger.close()
 
     best = db.best()
     (out_dir / "best.py").write_text(best.code)
+    (out_dir / "lineage.md").write_text(lineage_table(lineage(db, best), notes))
     with open(out_dir / "history.jsonl", "w") as f:
         for p in db.all:
             f.write(json.dumps({k: v for k, v in asdict(p).items() if k != "code"}) + "\n")
     print(f"\nbest score {best.score:.4f}  stats {stats}\nsaved to {out_dir}")
+    return out_dir
 
 
 if __name__ == "__main__":

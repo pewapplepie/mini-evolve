@@ -23,8 +23,17 @@ Requires [uv](https://docs.astral.sh/uv/) (Python 3.12 is installed automaticall
     # real run (loads the key from .env)
     uv run --env-file .env python evolve.py examples/circle_packing --iterations 200 --workers 8
 
-Best program and history are saved under `examples/<problem>/runs/<timestamp>/`
-(git-ignored).
+Each run saves to `examples/<problem>/runs/<timestamp>/` (git-ignored):
+
+- `best.py` – best program found.
+- `ledger.jsonl` – one line per evaluated edit, written as it happens: parent, score
+  delta, tasks gained and lost, change in EVOLVE-block size, the proposer's stated
+  idea, model and tokens.
+- `lineage.md` – the winner's version history, root first, as a table.
+- `history.jsonl` – every program kept (without code).
+
+Use the ledger to tell real gains from growth: an edit that gains no task while the
+code grows is a candidate for removal.
 
 ## Test
 
@@ -37,7 +46,9 @@ Make a folder under `examples/` with:
 
 - `initial.py` – starting program; the editable region sits between
   `# EVOLVE-BLOCK-START` and `# EVOLVE-BLOCK-END`. Edits outside it are rejected.
-- `evaluate.py` – `evaluate(path) -> {"score": float, ...}`, optional
+- `evaluate.py` – `evaluate(path) -> {"score": float, ...}`. Return
+  `"tasks": {name: value in [0, 1]}` too (1 = pass) to get per-task attribution in
+  the ledger. Optional
   `quick_check(path) -> bool` (cascade stage 1).
 - `problem.md` – optional plain-English description put in the prompt.
 

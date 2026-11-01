@@ -1,8 +1,10 @@
 import asyncio
+import json
+import random
 from types import SimpleNamespace
 
 import evolve
-from evolve import Database, Program, apply_diffs
+from evolve import Database, Program, apply_diffs, block_size, flips, idea_of
 
 CODE = """import math
 # EVOLVE-BLOCK-START
@@ -67,8 +69,67 @@ def test_llm_reads_text_after_thinking_block():
     async def create(**kw):
         return SimpleNamespace(
             stop_reason="end_turn",
+            usage=SimpleNamespace(input_tokens=10, output_tokens=3),
             content=[SimpleNamespace(type="thinking", thinking=""),
                      SimpleNamespace(type="text", text="hello")])
 
     llm.client = SimpleNamespace(messages=SimpleNamespace(create=create))
-    assert asyncio.run(llm.propose("p")) == "hello"
+    text, usage = asyncio.run(llm.propose("p"))
+    assert text == "hello"
+    assert usage == {"model": "m", "in_tokens": 10, "out_tokens": 3}
+
+
+# ---------------------------------------------------------------- ledger
+
+def test_flips_reports_fixed_and_broken_tasks():
+    before = {"ws_reconnect": 1.0, "fix_logon": 0.0, "fix_gap": 0.5}
+    after = {"ws_reconnect": 0.0, "fix_logon": 1.0, "fix_gap": 0.9, "new_task": 1.0}
+    assert flips(before, after) == {"gained": ["fix_logon", "new_task"],
+                                    "lost": ["ws_reconnect"]}
+
+
+def test_flips_partial_credit_is_not_a_pass():
+    assert flips({"t": 0.2}, {"t": 0.99}) == {"gained": [], "lost": []}
+
+
+def test_block_size_counts_only_evolve_block():
+    assert block_size(CODE) == 2
+    assert block_size(CODE.replace("y = 2.0", "y = 2.0\n\nz = 3.0")) == 3
+
+
+def test_idea_is_text_before_first_edit():
+    resp = "Add a  retry\nloop.\n<<<<<<< SEARCH\nx = 1.0\n=======\nx = 2.0\n>>>>>>> REPLACE"
+    assert idea_of(resp) == "Add a retry loop."
+
+
+TOY_INITIAL = """# EVOLVE-BLOCK-START
+x = 1.0
+# EVOLVE-BLOCK-END
+"""
+
+# Reads the candidate as text; never executes it. Two tasks, pass at 1.
+TOY_EVALUATE = """import re
+def evaluate(path):
+    x = float(re.search(r"x = (\\S+)", open(path).read()).group(1))
+    return {"score": x, "tasks": {"big": float(x >= 1.05), "small": float(x <= 0.95)}}
+"""
+
+
+def test_mock_run_writes_ledger_and_lineage(tmp_path):
+    (tmp_path / "initial.py").write_text(TOY_INITIAL)
+    (tmp_path / "evaluate.py").write_text(TOY_EVALUATE)
+    args = SimpleNamespace(problem=str(tmp_path), mock=True, iterations=12, workers=4,
+                           islands=2, migrate_every=5, timeout=30)
+    random.seed(0)
+    out = asyncio.run(evolve.main(args))
+
+    recs = [json.loads(line) for line in (out / "ledger.jsonl").read_text().splitlines()]
+    ok = [r for r in recs if r["status"] == "ok"]
+    assert ok and all(r["idea"] == "nudge a constant" for r in ok)
+    assert all(r["size_delta"] == 0 for r in ok)             # nudges never grow the code
+    assert any(r["gained"] == ["big"] for r in ok)
+    for r in ok:                                             # "big" flips only on crossing 1.05
+        parent_x = r["score"] - r["delta"]
+        assert ("big" in r["gained"]) == (r["score"] >= 1.05 > parent_x)
+    lineage_md = (out / "lineage.md").read_text()
+    assert lineage_md.startswith("| id | gen |") and "initial program" in lineage_md

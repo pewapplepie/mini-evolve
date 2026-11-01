@@ -44,12 +44,14 @@ went from 4000 to 16000 so thinking does not truncate the diff.
 
 ## Not fixed: worth doing before real runs
 1. **No checkpoint or resume.** `history.jsonl` is written only at the end and omits
-   code. A crash after hours loses the population. Write each program (with code) as it
+   code (`ledger.jsonl` is written as the run goes, but also has no code). A crash after
+   hours loses the population. Write each program (with code) as it
    is added, and add `--resume <run_dir>`.
 2. **Duplicate check races.** Two workers can generate the same child concurrently;
    both get evaluated. Cheap for circle packing, expensive for agent evaluation. Add the
    code to `seen_code` before evaluating.
-3. **No cost tracking.** Log `usage` tokens per call and stop at a budget.
+3. **No cost budget.** Tokens per call are now logged in `ledger.jsonl` and totalled
+   in the final stats, but nothing stops the run at a budget yet.
 
 ## Hand-off plan: gaps for the Rust HFT agent stage
 1. **Noise.** An agent harness scored on N tasks is stochastic. Selection on one run per
