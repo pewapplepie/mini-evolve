@@ -67,6 +67,7 @@ Task families:
 4. Add held-out split, per-category scores, and a release-gate script.
 
 ## Reading list
+Filtered by source credibility (lab, venue, citations) in docs/READING_LIST.md.
 Evolve: AlphaEvolve 2506.13131 · ShinkaEvolve 2509.19349 · CodeEvolve 2510.14150 ·
 What Do Evolutionary Coding Agents Evolve? 2605.20086 · Darwin Gödel Machine 2505.22954 · OpenEvolve.
 Prompt vs RL: GEPA 2507.19457.
