@@ -3,6 +3,7 @@
 AlphaEvolve-style search loop, being extended to evolve a Rust HFT coding-agent harness.
 Read docs/HANDOFF.md (goals, decisions) and docs/REVIEW.md (known gaps, order of work)
 before starting new work.
+docs/README.md maps the research material (primer, filtered reading list, notes).
 
 ## Commands
 - `uv run pytest` – tests (fast, no API key)
