@@ -13,9 +13,12 @@ A problem folder needs:
                    at most 10 s, so keep it cheap and do not run the whole candidate)
     problem.md   - optional plain-English description put in the prompt
 
-Each run writes runs/<time>/ledger.jsonl (one line per evaluated edit: score delta,
-tasks gained and lost, size change, the proposer's stated idea, tokens) and
+Each run writes runs/<time>/ledger.jsonl (one line per proposal: status, score delta,
+tasks gained and lost, size change, the proposer's stated idea, tokens), programs.jsonl
+(every program kept, with code; --resume <run_dir> continues a run from it) and
 lineage.md (the winner's version history), so you can tell real gains from growth.
+The proposer is shown the last --history attempts on its parent's lineage and the lines
+removed earlier, so it does not retry or re-add what the run already tried (0 = off).
 """
 import argparse, asyncio, json, math, os, random, re, signal, sys, tempfile, time
 from dataclasses import dataclass, asdict
@@ -34,6 +37,13 @@ class Program:
     generation: int
 
 
+def fingerprint(code: str) -> str:
+    """Code with comment-only lines and all whitespace removed: two programs that differ
+    only in formatting or comments count as the same program."""
+    lines = [ln for ln in code.splitlines() if not ln.strip().startswith(("#", "//"))]
+    return "".join("".join(ln.split()) for ln in lines)
+
+
 class Database:
     """Islands model: separate sub-populations that evolve mostly independently,
     with occasional migration of the best program. Keeps diversity."""
@@ -42,11 +52,11 @@ class Database:
         self.islands = [[] for _ in range(n_islands)]
         self.island_size = island_size
         self.all: list[Program] = []
-        self.seen_code: set[str] = set()
+        self.seen_code: set[str] = set()     # fingerprints of every program tried
 
     def add(self, p: Program):
         self.all.append(p)
-        self.seen_code.add(p.code)
+        self.seen_code.add(fingerprint(p.code))
         isl = self.islands[p.island]
         isl.append(p)
         isl.sort(key=lambda x: x.score, reverse=True)
@@ -96,13 +106,15 @@ Briefly state your idea first, then the edits. Aim to raise the score."""
 LANGUAGES = {".py": "python", ".rs": "rust"}        # initial.* suffix -> prompt code fence
 
 
-def build_prompt(problem_md, parent, inspirations, lang="python"):
+def build_prompt(problem_md, parent, inspirations, lang="python", history=""):
     parts = []
     if problem_md:
         parts.append(f"## Problem\n{problem_md}")
     for i, p in enumerate(inspirations):
         parts.append(f"## Inspiration program {i+1} (score={p.score:.4f}, "
                      f"metrics={json.dumps(p.metrics)})\n```{lang}\n{p.code}\n```")
+    if history:                                  # what this lineage already tried
+        parts.append(history)
     parts.append(f"## Current program (score={parent.score:.4f}, "
                  f"metrics={json.dumps(parent.metrics)})\n```{lang}\n{parent.code}\n```")
     parts.append("Propose an improvement to the current program as SEARCH/REPLACE edits.")
@@ -315,6 +327,47 @@ def lineage_table(chain: list[Program], notes: dict) -> str:
                     f"| {', '.join(n.get('lost', []))} | {idea} |")
     return "\n".join(rows) + "\n"
 
+
+OUTCOME = {"failed": "failed evaluation", "bad_diff": "edit did not apply",
+           "dup": "duplicate of a program already tried"}
+
+
+def removed_lines(chain: list[Program], limit=8) -> list[str]:
+    """Lines some ancestor dropped that the newest program does not have, most recently
+    removed first: what the lineage already tried and took out."""
+    blocks = [{ln.strip() for ln in (_split_block(p.code) or ("", p.code, ""))[1].splitlines()
+               if ln.strip()} for p in chain]
+    gone = []
+    for older, newer in reversed(list(zip(blocks, blocks[1:], strict=False))):
+        gone += sorted(older - newer - blocks[-1] - set(gone))
+    return gone[:limit]
+
+
+def attempt_history(db: Database, parent: Program, attempts: dict, limit=10) -> str:
+    """What the loop remembers about this lineage, for the proposer: the most recent
+    proposals on the parent and its ancestors with their outcome, and lines removed
+    earlier. Only this lineage, capped, so it cannot crowd out the program itself."""
+    chain = lineage(db, parent)
+    recs = sorted((r for p in chain for r in attempts.get(p.id, [])),
+                  key=lambda r: r["step"], reverse=True)[:limit]
+    lines = []
+    for r in recs:
+        if r["status"] == "ok":
+            out = f"{r['delta']:+.4f}"
+            if r.get("gained") or r.get("lost"):
+                out += f" (gained {', '.join(r['gained'])}; lost {', '.join(r['lost'])})"
+        else:
+            out = OUTCOME[r["status"]]
+        lines.append(f"- on program {r['parent']}: {r['idea'] or '(no stated idea)'} -> {out}")
+    parts = []
+    if lines:
+        parts.append("## Attempts on this lineage, most recent first\n" + "\n".join(lines))
+    gone = removed_lines(chain)
+    if gone:
+        parts.append("## Removed earlier in this lineage (re-add only with a new reason)\n"
+                     + "\n".join(f"- {ln}" for ln in gone))
+    return "\n\n".join(parts)
+
 # ---------------------------------------------------------------- 6. the async loop
 
 async def main(args):
@@ -329,23 +382,39 @@ async def main(args):
 
     llm = MockLLM() if args.mock else LLM()
     db = Database(n_islands=args.islands)
-    out_dir = pdir / "runs" / time.strftime("%Y%m%d-%H%M%S")
-    out_dir.mkdir(parents=True)
-
-    m = await evaluate(evaluator, init_code, args.timeout, suffix)
-    if m is not None and args.confirm > 1:        # the first best needs a score to trust too
-        m, _ = await confirmed(evaluator, init_code, args.timeout, suffix, m, args.confirm)
-    if m is None:
-        sys.exit("Initial program fails evaluation; fix it first.")
-    for i in range(args.islands):                 # seed every island
-        db.add(Program(len(db.all), init_code, m["score"], m, None, i, 0))
-    print(f"initial score {m['score']:.4f}")
+    notes = {}                                   # program id -> its ledger record
+    attempts = {}                                # parent id -> every proposal made on it
+    start = 0                                    # first step number of this session
+    resume = getattr(args, "resume", None)
+    if resume:                                   # continue a run from its own files
+        out_dir = Path(resume)
+        for line in (out_dir / "programs.jsonl").read_text().splitlines():
+            db.add(Program(**json.loads(line)))
+        for line in (out_dir / "ledger.jsonl").read_text().splitlines():
+            rec = json.loads(line)
+            attempts.setdefault(rec["parent"], []).append(rec)
+            if rec["status"] == "ok":
+                notes[rec["id"]] = rec
+            start = max(start, rec["step"] + 1)
+        print(f"resumed {len(db.all)} programs, best {db.best().score:.4f}")
+    else:
+        out_dir = pdir / "runs" / time.strftime("%Y%m%d-%H%M%S")
+        out_dir.mkdir(parents=True)
+        m = await evaluate(evaluator, init_code, args.timeout, suffix)
+        if m is not None and args.confirm > 1:    # the first best needs a score to trust too
+            m, _ = await confirmed(evaluator, init_code, args.timeout, suffix, m, args.confirm)
+        if m is None:
+            sys.exit("Initial program fails evaluation; fix it first.")
+        for i in range(args.islands):             # seed every island
+            db.add(Program(len(db.all), init_code, m["score"], m, None, i, 0))
+        print(f"initial score {m['score']:.4f}")
 
     stats = {"done": 0, "bad_diff": 0, "dup": 0, "failed": 0, "improved": 0, "confirmed": 0,
              "in_tokens": 0, "out_tokens": 0}
-    added = 0
-    notes = {}                                   # program id -> its ledger record
-    ledger = open(out_dir / "ledger.jsonl", "w")
+    added = sum(1 for p in db.all if p.parent_id is not None)
+    history_n = getattr(args, "history", 10)
+    ledger = open(out_dir / "ledger.jsonl", "a")
+    programs = open(out_dir / "programs.jsonl", "a")
     sem = asyncio.Semaphore(args.workers)
     lock = asyncio.Lock()
 
@@ -353,26 +422,47 @@ async def main(args):
         ledger.write(json.dumps(rec) + "\n")
         ledger.flush()                           # survives a crash mid-run
 
+    def save(p):                                 # the checkpoint that --resume reads
+        programs.write(json.dumps(asdict(p)) + "\n")
+        programs.flush()
+
+    def remember(rec):                           # shown to the proposer next time
+        attempts.setdefault(rec["parent"], []).append(rec)
+        log(rec)
+
+    if not resume:
+        for p in db.all:
+            save(p)
+
     async def one_step(step):
         nonlocal added
         async with sem:
             island = step % args.islands
             parent, insp = db.sample(island)
+            history = attempt_history(db, parent, attempts, history_n) if history_n else ""
             try:
-                resp, usage = await llm.propose(build_prompt(problem_md, parent, insp, lang))
+                resp, usage = await llm.propose(
+                    build_prompt(problem_md, parent, insp, lang, history))
             except Exception as e:
                 print(f"  llm error: {e}")
                 stats["failed"] += 1
                 return
             stats["in_tokens"] += usage["in_tokens"]
             stats["out_tokens"] += usage["out_tokens"]
+            rec = {"step": step, "parent": parent.id, "island": island,
+                   "idea": idea_of(resp), **usage}
             child = apply_diffs(parent.code, resp)
             if child is None:
                 stats["bad_diff"] += 1
+                remember({**rec, "status": "bad_diff"})
                 return
-            if child in db.seen_code:            # cache: skip duplicates
+            fp = fingerprint(child)
+            if fp in db.seen_code:               # cache: skip duplicates
                 stats["dup"] += 1
+                remember({**rec, "status": "dup"})
                 return
+            db.seen_code.add(fp)                 # claim it before the slow evaluation, so a
+                                                 # concurrent worker with the same child skips it
             metrics = await evaluate(evaluator, child, args.timeout, suffix)
             scores = None
             if metrics is not None and args.confirm > 1 and metrics["score"] > db.best().score:
@@ -380,20 +470,18 @@ async def main(args):
                                                   metrics, args.confirm)
             async with lock:
                 stats["done"] += 1
-                rec = {"step": step, "parent": parent.id, "island": island,
-                       "idea": idea_of(resp), **usage}
                 if scores:                       # every measurement behind a confirmed score
                     stats["confirmed"] += 1
                     rec["scores"] = scores
                 if metrics is None:
                     stats["failed"] += 1
-                    db.seen_code.add(child)
-                    log({**rec, "status": "failed"})
+                    remember({**rec, "status": "failed"})
                     return
                 best_before = db.best().score
                 p = Program(len(db.all), child, metrics["score"], metrics,
                             parent.id, island, parent.generation + 1)
                 db.add(p)
+                save(p)
                 added += 1
                 rec = {**rec, "status": "ok", "id": p.id, "gen": p.generation,
                        "score": p.score, "delta": p.score - parent.score,
@@ -402,7 +490,7 @@ async def main(args):
                        "size_delta": block_size(child) - block_size(parent.code),
                        "new_best": p.score > best_before}
                 notes[p.id] = rec
-                log(rec)
+                remember(rec)
                 if p.score > best_before:
                     stats["improved"] += 1
                     print(f"[step {step}] new best {p.score:.4f} "
@@ -413,16 +501,14 @@ async def main(args):
                     db.migrate()
 
     try:
-        await asyncio.gather(*(one_step(s) for s in range(args.iterations)))
+        await asyncio.gather(*(one_step(s) for s in range(start, start + args.iterations)))
     finally:
         ledger.close()
+        programs.close()
 
     best = db.best()
     (out_dir / f"best{suffix}").write_text(best.code)
     (out_dir / "lineage.md").write_text(lineage_table(lineage(db, best), notes))
-    with open(out_dir / "history.jsonl", "w") as f:
-        for p in db.all:
-            f.write(json.dumps({k: v for k, v in asdict(p).items() if k != "code"}) + "\n")
     print(f"\nbest score {best.score:.4f}  stats {stats}\nsaved to {out_dir}")
     return out_dir
 
@@ -435,6 +521,10 @@ if __name__ == "__main__":
     ap.add_argument("--islands", type=int, default=4)
     ap.add_argument("--migrate-every", type=int, default=20)
     ap.add_argument("--timeout", type=float, default=60, help="seconds per evaluation")
+    ap.add_argument("--history", type=int, default=10,
+                    help="attempts on the parent's lineage shown to the proposer (0 = none)")
+    ap.add_argument("--resume", metavar="RUN_DIR",
+                    help="continue a run from its programs.jsonl and ledger.jsonl")
     ap.add_argument("--confirm", type=int, default=1,
                     help="for noisy evaluators: evaluate a would-be best this many times "
                          "and score it by the median (1 = trust the first measurement)")
