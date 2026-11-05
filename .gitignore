@@ -11,6 +11,9 @@ __pycache__/
 # Evolution outputs
 examples/*/runs/
 
+# Rust build artifacts
+target/
+
 # OS / editors
 .DS_Store
 .idea/

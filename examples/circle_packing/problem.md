@@ -4,4 +4,4 @@ maximizing the sum of their radii. construct_packing() must return
 Overlapping or out-of-bounds packings score 0. Circles may have different sizes.
 Ideas: non-uniform sizes, hexagonal-ish layouts, optimizing positions/radii
 numerically (e.g. iterative growth or scipy.optimize if available).
-Runtime limit is about 60 seconds.
+Runtime limit is about 50 seconds.

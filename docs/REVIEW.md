@@ -42,6 +42,42 @@ went from 4000 to 16000 so thinking does not truncate the diff.
 - Code needs Python 3.10+ (`int | None`); your default `python3` is 3.8.5. Pinned to
   3.12 via `uv` and `.python-version`.
 
+### Later fixes (2026-11-04)
+- A SEARCH/REPLACE edit with an empty replacement did not parse, so the proposer could
+  not delete code; a deletion followed by another edit spliced the second edit's markers
+  into the program. CRLF responses did not parse either. All three now apply.
+- Circle packing's `quick_check` ran the whole candidate under the 10 s stage-1 limit,
+  so the real time limit was 10 s (the prompt said 60) and every candidate ran twice.
+  It is now a static check; the candidate runs once, with 50 s.
+- On timeout only the runner was killed. The candidate, a grandchild started by
+  `evaluate.py`, kept running. The runner now gets its own process group and the whole
+  group is killed, also when the run is cancelled.
+
+### Rust problems (2026-11-04)
+- `evolve.py` no longer assumes Python: the initial program is `initial.*`, markers are
+  matched without their comment prefix, and the prompt fences code in the problem's
+  language.
+- `examples/feed_arbiter/` is the first Rust problem, with anti-gaming tests in
+  `tests/test_feed_arbiter.py`. It is a single-file optimisation task, not yet the
+  coding-agent harness: a step towards hand-off step 1, useful for exercising a noisy,
+  compiled evaluator cheaply.
+- Open for this problem: the source scan is a deny list, so it is a second layer behind
+  `forbid(unsafe_code)` and the stdin hand-over, not a sandbox.
+
+### Noisy selection (2026-11-04)
+The first real run on the feed arbiter (30 proposals) reported a best of 184; re-measured
+five times the same program scored 152, 152, 153, 153, 186. The loop had crowned a lucky
+measurement. Two causes, two fixes:
+- The driver allocated its recording buffers inside each timed pass, so page faults
+  landed in the measurement, and five passes were too few to warm up. Buffers are now
+  allocated once and touched first. Some programs also ran one workload at one of two
+  speeds, fixed per process, so each workload is now launched five times and the fastest
+  pass counts. Spread across repeated evaluations fell from about 20% to about 2%.
+- `--confirm N` evaluates a would-be best N times and scores it by the median (gap 1
+  below, in part: programs that are never a would-be best keep a single measurement).
+Still open from that run: every island found the same first improvement, and later
+proposals repeated earlier ones because the prompt has no record of what was tried.
+
 ## Not fixed: worth doing before real runs
 1. **No checkpoint or resume.** `history.jsonl` is written only at the end and omits
    code (`ledger.jsonl` is written as the run goes, but also has no code). A crash after

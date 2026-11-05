@@ -4,18 +4,20 @@
     python evolve.py examples/circle_packing --mock      # no API key, tests the plumbing
 
 A problem folder needs:
-    initial.py   - starting program, with the editable region between
-                   '# EVOLVE-BLOCK-START' and '# EVOLVE-BLOCK-END'
+    initial.*    - starting program in any language (initial.py, initial.rs, ...), with
+                   the editable region between two comment lines containing
+                   EVOLVE-BLOCK-START and EVOLVE-BLOCK-END
     evaluate.py  - defines evaluate(program_path) -> {"score": float, ...}
                    optional "tasks": {name: value in [0, 1]} for per-task attribution
-                   optional quick_check(program_path) -> bool  (cascade stage 1)
+                   optional quick_check(program_path) -> bool  (cascade stage 1; it gets
+                   at most 10 s, so keep it cheap and do not run the whole candidate)
     problem.md   - optional plain-English description put in the prompt
 
 Each run writes runs/<time>/ledger.jsonl (one line per evaluated edit: score delta,
 tasks gained and lost, size change, the proposer's stated idea, tokens) and
 lineage.md (the winner's version history), so you can tell real gains from growth.
 """
-import argparse, asyncio, json, math, os, random, re, sys, tempfile, time
+import argparse, asyncio, json, math, os, random, re, signal, sys, tempfile, time
 from dataclasses import dataclass, asdict
 from pathlib import Path
 
@@ -91,21 +93,26 @@ SEARCH text must match the current program exactly (including indentation).
 Briefly state your idea first, then the edits. Aim to raise the score."""
 
 
-def build_prompt(problem_md, parent, inspirations):
+LANGUAGES = {".py": "python", ".rs": "rust"}        # initial.* suffix -> prompt code fence
+
+
+def build_prompt(problem_md, parent, inspirations, lang="python"):
     parts = []
     if problem_md:
         parts.append(f"## Problem\n{problem_md}")
     for i, p in enumerate(inspirations):
         parts.append(f"## Inspiration program {i+1} (score={p.score:.4f}, "
-                     f"metrics={json.dumps(p.metrics)})\n```python\n{p.code}\n```")
+                     f"metrics={json.dumps(p.metrics)})\n```{lang}\n{p.code}\n```")
     parts.append(f"## Current program (score={parent.score:.4f}, "
-                 f"metrics={json.dumps(parent.metrics)})\n```python\n{parent.code}\n```")
+                 f"metrics={json.dumps(parent.metrics)})\n```{lang}\n{parent.code}\n```")
     parts.append("Propose an improvement to the current program as SEARCH/REPLACE edits.")
     return "\n\n".join(parts)
 
 # ---------------------------------------------------------------- 3. LLM (ensemble)
 
-DIFF_RE = re.compile(r"<<<<<<< SEARCH\n(.*?)\n=======\n(.*?)\n>>>>>>> REPLACE", re.S)
+# The replacement part is optional (lazily, so it cannot swallow the next edit):
+# an empty one deletes the SEARCH text.
+DIFF_RE = re.compile(r"<<<<<<< SEARCH\n(.*?)\n=======\n(?:(.*?)\n)??>>>>>>> REPLACE", re.S)
 
 
 class LLM:
@@ -136,8 +143,8 @@ class MockLLM:
 
     async def propose(self, prompt: str) -> tuple[str, dict]:
         usage = {"model": "mock", "in_tokens": 0, "out_tokens": 0}
-        code = prompt.rsplit("```python\n", 1)[1].split("\n```", 1)[0]
-        block = code.split("# EVOLVE-BLOCK-START", 1)[1].split("# EVOLVE-BLOCK-END", 1)[0]
+        code = re.findall(r"```\w*\n(.*?)\n```", prompt, re.S)[-1]    # the current program
+        block = (_split_block(code) or ("", code, ""))[1]
         lines = [l for l in block.splitlines() if re.search(r"\d+\.\d+", l)]
         if not lines:
             return "no idea", usage
@@ -151,23 +158,39 @@ class MockLLM:
                 usage)
 
 
+def _split_block(code: str):
+    """(head, block, tail) around the two marker lines, or None without both. Markers
+    are matched without their comment prefix, so any language's comments work."""
+    lines = code.splitlines(keepends=True)
+    start = next((i for i, line in enumerate(lines) if "EVOLVE-BLOCK-START" in line), None)
+    if start is None:
+        return None
+    end = next((i for i in range(start + 1, len(lines)) if "EVOLVE-BLOCK-END" in lines[i]), None)
+    if end is None:
+        return None
+    return "".join(lines[:start + 1]), "".join(lines[start + 1:end]), "".join(lines[end:])
+
+
 def _outside_block(code: str):
-    head, sep, rest = code.partition("# EVOLVE-BLOCK-START")
-    _, sep2, tail = rest.partition("# EVOLVE-BLOCK-END")
-    return (head, tail) if sep and sep2 else None
+    parts = _split_block(code)
+    return (parts[0], parts[2]) if parts else None
 
 
 def apply_diffs(code: str, response: str) -> str | None:
     """Apply SEARCH/REPLACE blocks. Returns None if any edit fails to apply
     or touches code outside the EVOLVE block."""
-    edits = DIFF_RE.findall(response)
+    edits = DIFF_RE.findall(response.replace("\r\n", "\n"))
     if not edits:
         return None
     frame = _outside_block(code)
     for search, replace in edits:
-        if not search.strip() or search not in code:
+        start = code.find(search)
+        if not search.strip() or start < 0:
             return None
-        code = code.replace(search, replace, 1)
+        end = start + len(search)
+        if not replace and code[end:end + 1] == "\n":
+            end += 1                             # deletion: drop the line, not just its text
+        code = code[:start] + replace + code[end:]
     if frame is not None and _outside_block(code) != frame:
         return None
     return code
@@ -197,28 +220,31 @@ async def run_stage(evaluator: Path, prog_path: str, stage: str, timeout: float)
     result = runner[:-len("_runner.py")] + "_result.json"
     proc = await asyncio.create_subprocess_exec(
         sys.executable, "-I", runner, str(evaluator), stage, prog_path, result,
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True)                  # own process group, so we can kill all of it
     try:
         await asyncio.wait_for(proc.wait(), timeout)
         if proc.returncode != 0:
             return None
         with open(result) as f:
             return json.load(f)
-    except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
-        return None
-    except Exception:
+    except Exception:                            # includes the timeout
         return None
     finally:
+        if proc.returncode is None:              # timed out or cancelled. Kill the group:
+            try:                                 # evaluators run the candidate as a child,
+                os.killpg(proc.pid, signal.SIGKILL)   # which proc.kill() would orphan
+            except ProcessLookupError:
+                pass
+            await proc.wait()
         for path in (runner, result):
             if os.path.exists(path):
                 os.unlink(path)
 
 
-async def evaluate(evaluator: Path, code: str, timeout: float):
+async def evaluate(evaluator: Path, code: str, timeout: float, suffix: str = ".py"):
     """Evaluation cascade: cheap check first, full evaluation only if it passes."""
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
+    with tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False) as f:
         f.write(code)
         path = f.name
     try:
@@ -234,12 +260,25 @@ async def evaluate(evaluator: Path, code: str, timeout: float):
     finally:
         os.unlink(path)
 
+async def confirmed(evaluator: Path, code: str, timeout: float, suffix: str, first: dict,
+                    runs: int):
+    """A noisy evaluator can hand any program one lucky score. Before a program is crowned
+    best, evaluate it `runs` times in all and keep the evaluation with the median score.
+    Returns (that evaluation, all scores in order), or (None, scores) if a rerun fails."""
+    results = [first]
+    while len(results) < runs:
+        m = await evaluate(evaluator, code, timeout, suffix)
+        if m is None:
+            return None, [r["score"] for r in results]
+        results.append(m)
+    scores = [r["score"] for r in results]
+    return sorted(results, key=lambda r: r["score"])[len(results) // 2], scores
+
 # ---------------------------------------------------------------- 5. ledger (gain or just growth?)
 
 def block_size(code: str) -> int:
     """Non-blank lines inside the EVOLVE block: the size we want to stay small."""
-    _, sep, rest = code.partition("# EVOLVE-BLOCK-START")
-    block = rest.partition("# EVOLVE-BLOCK-END")[0] if sep else code
+    block = (_split_block(code) or ("", code, ""))[1]
     return sum(1 for line in block.splitlines() if line.strip())
 
 
@@ -282,21 +321,27 @@ async def main(args):
     pdir = Path(args.problem)
     evaluator = (pdir / "evaluate.py").resolve()
     problem_md = (pdir / "problem.md").read_text() if (pdir / "problem.md").exists() else ""
-    init_code = (pdir / "initial.py").read_text()
+    initial = sorted(pdir.glob("initial.*"))
+    if len(initial) != 1:
+        sys.exit(f"{pdir} needs exactly one initial.* program, found {len(initial)}.")
+    init_code, suffix = initial[0].read_text(), initial[0].suffix
+    lang = LANGUAGES.get(suffix, suffix.lstrip("."))
 
     llm = MockLLM() if args.mock else LLM()
     db = Database(n_islands=args.islands)
     out_dir = pdir / "runs" / time.strftime("%Y%m%d-%H%M%S")
     out_dir.mkdir(parents=True)
 
-    m = await evaluate(evaluator, init_code, args.timeout)
+    m = await evaluate(evaluator, init_code, args.timeout, suffix)
+    if m is not None and args.confirm > 1:        # the first best needs a score to trust too
+        m, _ = await confirmed(evaluator, init_code, args.timeout, suffix, m, args.confirm)
     if m is None:
         sys.exit("Initial program fails evaluation; fix it first.")
     for i in range(args.islands):                 # seed every island
         db.add(Program(len(db.all), init_code, m["score"], m, None, i, 0))
     print(f"initial score {m['score']:.4f}")
 
-    stats = {"done": 0, "bad_diff": 0, "dup": 0, "failed": 0, "improved": 0,
+    stats = {"done": 0, "bad_diff": 0, "dup": 0, "failed": 0, "improved": 0, "confirmed": 0,
              "in_tokens": 0, "out_tokens": 0}
     added = 0
     notes = {}                                   # program id -> its ledger record
@@ -314,7 +359,7 @@ async def main(args):
             island = step % args.islands
             parent, insp = db.sample(island)
             try:
-                resp, usage = await llm.propose(build_prompt(problem_md, parent, insp))
+                resp, usage = await llm.propose(build_prompt(problem_md, parent, insp, lang))
             except Exception as e:
                 print(f"  llm error: {e}")
                 stats["failed"] += 1
@@ -328,11 +373,18 @@ async def main(args):
             if child in db.seen_code:            # cache: skip duplicates
                 stats["dup"] += 1
                 return
-            metrics = await evaluate(evaluator, child, args.timeout)
+            metrics = await evaluate(evaluator, child, args.timeout, suffix)
+            scores = None
+            if metrics is not None and args.confirm > 1 and metrics["score"] > db.best().score:
+                metrics, scores = await confirmed(evaluator, child, args.timeout, suffix,
+                                                  metrics, args.confirm)
             async with lock:
                 stats["done"] += 1
                 rec = {"step": step, "parent": parent.id, "island": island,
                        "idea": idea_of(resp), **usage}
+                if scores:                       # every measurement behind a confirmed score
+                    stats["confirmed"] += 1
+                    rec["scores"] = scores
                 if metrics is None:
                     stats["failed"] += 1
                     db.seen_code.add(child)
@@ -356,7 +408,7 @@ async def main(args):
                     print(f"[step {step}] new best {p.score:.4f} "
                           f"(gen {p.generation}, island {island}, size {rec['size_delta']:+d}"
                           f", gained {rec['gained']}, lost {rec['lost']})")
-                    (out_dir / "best.py").write_text(p.code)
+                    (out_dir / f"best{suffix}").write_text(p.code)
                 if added % args.migrate_every == 0:
                     db.migrate()
 
@@ -366,7 +418,7 @@ async def main(args):
         ledger.close()
 
     best = db.best()
-    (out_dir / "best.py").write_text(best.code)
+    (out_dir / f"best{suffix}").write_text(best.code)
     (out_dir / "lineage.md").write_text(lineage_table(lineage(db, best), notes))
     with open(out_dir / "history.jsonl", "w") as f:
         for p in db.all:
@@ -383,6 +435,9 @@ if __name__ == "__main__":
     ap.add_argument("--islands", type=int, default=4)
     ap.add_argument("--migrate-every", type=int, default=20)
     ap.add_argument("--timeout", type=float, default=60, help="seconds per evaluation")
+    ap.add_argument("--confirm", type=int, default=1,
+                    help="for noisy evaluators: evaluate a would-be best this many times "
+                         "and score it by the median (1 = trust the first measurement)")
     ap.add_argument("--mock", action="store_true", help="no API; random numeric tweaks")
     ap.add_argument("--seed", type=int, default=None)
     a = ap.parse_args()

@@ -39,6 +39,50 @@ def test_apply_diff_rejects_empty_search():
     assert apply_diffs(CODE, "<<<<<<< SEARCH\n\n=======\nimport os\n>>>>>>> REPLACE") is None
 
 
+DELETE_Y = "<<<<<<< SEARCH\ny = 2.0\n=======\n>>>>>>> REPLACE"
+
+
+def test_apply_diff_deletes_lines_with_empty_replacement():
+    assert apply_diffs(CODE, "idea\n" + DELETE_Y) == CODE.replace("y = 2.0\n", "")
+
+
+def test_apply_diff_deletion_followed_by_edit():
+    resp = "idea\n" + DELETE_Y + "\n" + edit("x = 1.0", "x = 3.0")
+    assert apply_diffs(CODE, resp) == CODE.replace("y = 2.0\n", "").replace("x = 1.0", "x = 3.0")
+
+
+def test_apply_diff_accepts_crlf_line_endings():
+    resp = edit("x = 1.0", "x = 3.0").replace("\n", "\r\n")
+    assert apply_diffs(CODE, resp) == CODE.replace("x = 1.0", "x = 3.0")
+
+
+RUST_CODE = """use std::collections::BTreeMap;
+// EVOLVE-BLOCK-START
+let x = 1.0;
+
+let y = 2.0;
+// EVOLVE-BLOCK-END
+fn main() {}
+"""
+
+
+def test_markers_work_with_any_comment_prefix():
+    assert apply_diffs(RUST_CODE, edit("let x = 1.0;", "let x = 3.0;")) == \
+        RUST_CODE.replace("x = 1.0", "x = 3.0")
+    assert apply_diffs(RUST_CODE, edit("fn main() {}", "fn main() { loop {} }")) is None
+    assert block_size(RUST_CODE) == 2
+
+
+def test_apply_diff_rejects_moving_the_end_marker():
+    resp = edit("let y = 2.0;", "let y = 2.0;\n// EVOLVE-BLOCK-END\nfn extra() {}")
+    assert apply_diffs(RUST_CODE, resp) is None
+
+
+def test_prompt_fences_code_in_the_problem_language():
+    parent = Program(0, RUST_CODE, 1.0, {}, None, 0, 0)
+    assert "```rust\n" + RUST_CODE in evolve.build_prompt("", parent, [], "rust")
+
+
 def prog(i, score, island=0):
     return Program(i, f"code{i}", score, {}, None, island, 0)
 
@@ -119,7 +163,7 @@ def test_mock_run_writes_ledger_and_lineage(tmp_path):
     (tmp_path / "initial.py").write_text(TOY_INITIAL)
     (tmp_path / "evaluate.py").write_text(TOY_EVALUATE)
     args = SimpleNamespace(problem=str(tmp_path), mock=True, iterations=12, workers=4,
-                           islands=2, migrate_every=5, timeout=30)
+                           islands=2, migrate_every=5, timeout=30, confirm=1)
     random.seed(0)
     out = asyncio.run(evolve.main(args))
 
@@ -133,3 +177,64 @@ def test_mock_run_writes_ledger_and_lineage(tmp_path):
         assert ("big" in r["gained"]) == (r["score"] >= 1.05 > parent_x)
     lineage_md = (out / "lineage.md").read_text()
     assert lineage_md.startswith("| id | gen |") and "initial program" in lineage_md
+
+
+def test_mock_run_evolves_a_non_python_program(tmp_path):
+    (tmp_path / "initial.rs").write_text(
+        "// EVOLVE-BLOCK-START\nlet x = 1.0;\n// EVOLVE-BLOCK-END\n")
+    (tmp_path / "evaluate.py").write_text(
+        "import re\n"
+        "def evaluate(path):\n"
+        "    assert path.endswith('.rs')\n"
+        "    return {'score': float(re.search(r'x = ([0-9.]+)', open(path).read()).group(1))}\n")
+    args = SimpleNamespace(problem=str(tmp_path), mock=True, iterations=12, workers=4,
+                           islands=2, migrate_every=5, timeout=30, confirm=1)
+    random.seed(0)
+    out = asyncio.run(evolve.main(args))
+
+    best = (out / "best.rs").read_text()
+    assert best.startswith("// EVOLVE-BLOCK-START\nlet x = ") and "1.0;" not in best
+
+
+# ---------------------------------------------------------------- noisy evaluators
+
+# Scores x, plus 100 the first time each distinct program is evaluated: a noisy
+# evaluator that hands every program one lucky measurement.
+LUCKY_EVALUATE = """import hashlib, os, re
+def evaluate(path):
+    src = open(path).read()
+    x = float(re.search(r"x = ([0-9.]+)", src).group(1))
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        os.close(os.open(os.path.join(here, hashlib.sha1(src.encode()).hexdigest()),
+                         os.O_CREAT | os.O_EXCL))
+    except FileExistsError:
+        return {"score": x}
+    return {"score": x + 100}
+"""
+
+
+def lucky_run(tmp_path, confirm):
+    (tmp_path / "initial.py").write_text(TOY_INITIAL)
+    (tmp_path / "evaluate.py").write_text(LUCKY_EVALUATE)
+    args = SimpleNamespace(problem=str(tmp_path), mock=True, iterations=12, workers=4,
+                           islands=2, migrate_every=5, timeout=30, confirm=confirm)
+    random.seed(0)
+    out = asyncio.run(evolve.main(args))
+
+    def read(name):
+        return [json.loads(line) for line in (out / name).read_text().splitlines()]
+    return read("history.jsonl"), read("ledger.jsonl")
+
+
+def test_one_lucky_measurement_is_crowned_without_confirmation(tmp_path):
+    history, _ = lucky_run(tmp_path, confirm=1)
+    assert max(p["score"] for p in history) > 100
+
+
+def test_confirmation_remeasures_a_would_be_best(tmp_path):
+    history, ledger = lucky_run(tmp_path, confirm=3)
+    assert max(p["score"] for p in history) < 100            # no lucky score was crowned
+    confirmed = [r for r in ledger if "scores" in r]
+    assert confirmed and all(len(r["scores"]) == 3 for r in confirmed)
+    assert all(r["score"] == sorted(r["scores"])[1] for r in confirmed)    # the median

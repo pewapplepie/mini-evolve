@@ -1,0 +1,14 @@
+# Driver crate for the feed arbiter problem. evaluate.py copies this folder to a temporary
+# directory, writes the candidate to src/solution.rs and builds it there, so it does not
+# build from here.
+[package]
+name = "feed-arbiter-worker"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "worker"
+path = "src/main.rs"
+
+# No dependencies: builds offline, and candidates cannot pull in a crate with unsafe code.
+[dependencies]

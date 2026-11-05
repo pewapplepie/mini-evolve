@@ -3,7 +3,7 @@ Invalid packings score 0. (AlphaEvolve reported ~2.635 on this problem.)
 
 The candidate runs in its own interpreter and only hands back numbers, so it
 cannot monkeypatch anything the validator below relies on."""
-import json, math, os, subprocess, sys, tempfile
+import ast, json, math, os, subprocess, sys, tempfile
 
 N, TOL = 26, 1e-9
 CANDIDATE_TIMEOUT = 50   # keep below evolve.py's --timeout
@@ -52,9 +52,21 @@ def _valid(centers, radii):
 
 
 def quick_check(path):
-    """Cascade stage 1: does it run and return the right shapes?"""
-    c, r = _load(path)
-    return len(c) == N and len(r) == N
+    """Cascade stage 1: is it valid Python that defines construct_packing?
+    Static on purpose. Stage 1 has a short time limit, so running the candidate
+    here would cap every program at that limit and run it twice."""
+    try:
+        with open(path) as f:
+            tree = ast.parse(f.read())
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "construct_packing":
+            return True
+        if isinstance(node, ast.Name) and node.id == "construct_packing" \
+                and isinstance(node.ctx, ast.Store):
+            return True
+    return False
 
 
 def evaluate(path):
