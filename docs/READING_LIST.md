@@ -1,7 +1,7 @@
 # Filtered reading list (by source credibility)
 
 Compiled 2026-11-05 from every arXiv ID in `research_notes/`, `reports/`, `docs/HANDOFF.md`
-and the memory papers discussed alongside them: 156 IDs in total.
+and the memory papers discussed alongside them: 157 IDs in total (see the additions log at the end).
 
 **How each paper was checked.** arXiv metadata came from the export API. Affiliations were
 read from the first page of the PDF for the 68 papers that carry claims in the report, and
@@ -160,6 +160,7 @@ and unknown-affiliation or listing-only 2512.17419, 2603.21454, 2603.28686, 2603
 | A | 2504.07952 | Dynamic Cheatsheet | Stanford (Jurafsky, Zou) | 24 | persistent test-time notebook |
 | A | 2509.25140 | ReasoningBank | Google Cloud AI Research, UIUC, Yale | ICLR 2026, 37 | self-judged strategy memory; memory-aware test-time scaling |
 | A | 2510.04618 | Agentic Context Engineering | Stanford, SambaNova, UC Berkeley | ICLR 2026, 43 | context collapse; delta updates merged by code |
+| A | 2610.22671 | MemoProAgent / MemoProBench | Meta Reality Labs, Meta Superintelligence Labs, Michigan State, UW, UIUC | Oct 2026, code released | a gate that decides whether a retrieved memory is worth acting on; oracle-vs-retrieval ablation shows retrieval, not storage, is the bottleneck |
 | A | 2507.05257 | MemoryAgentBench | UCSD (McAuley) | ICLR 2026, 23 | four memory abilities incl. selective forgetting |
 | A | 2404.13501 | Survey on the Memory Mechanism of LLM Agents | Renmin, Huawei | ACM TOIS, 258 | the standard survey |
 | A | 2605.06716 | From Storage to Experience (survey) | NUS | ACL 2026 Findings | storage → reflection → experience framing |
@@ -199,3 +200,9 @@ venue), 2606.30306 (no affiliations given), 2607.21962 (independent researcher).
 | "Structure transfers, prompt wording does not" | AHE ablation 2604.25850 (Fudan/PKU), qualified by AI2/UW and Shanghai AI Lab papers | solid on both sides |
 | "54% of harness-evolution gains are overfitting" | Amazon/NYU 2610.22466 | solid |
 | "Harness evolution fails to beat test-time scaling" | AI2/UW 2607.12227 | solid |
+
+## Additions log
+
+| Date | arXiv | Section | Tier | Evidence |
+|---|---|---|---|---|
+| 2026-11-05 | 2610.22671 | 5, memory | A | first-page affiliations read from the PDF: Meta Reality Labs, Meta Superintelligence Labs, Michigan State, UW, UIUC; v2 21 Oct 2026; code at facebookresearch/Memo-Pro-Agent |
