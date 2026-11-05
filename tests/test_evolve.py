@@ -318,3 +318,108 @@ def test_mock_run_logs_every_proposal_and_resumes(tmp_path):
     ids = [p["id"] for p in programs2]
     assert ids == sorted(ids) and len(set(ids)) == len(ids)          # ids keep growing
     assert (out / "best.py").exists() and (out / "lineage.md").exists()
+
+
+RUST_FN = "// EVOLVE-BLOCK-START\nfn hot(x: u64) -> u64 { x + 1 }\n// EVOLVE-BLOCK-END\n"
+LOOP = "for i in range(3):\n    x += i\n    y = x\n"
+
+
+def test_fingerprint_keeps_rust_attributes():
+    inlined = RUST_FN.replace("fn hot", "#[inline(always)]\nfn hot")
+    assert fingerprint(inlined, "rust") != fingerprint(RUST_FN, "rust")
+    commented = RUST_FN.replace("fn hot", "    // the hot path\n  fn  hot")
+    assert fingerprint(commented, "rust") == fingerprint(RUST_FN, "rust")
+    db = Database(n_islands=1, lang="rust")
+    db.add(mk(0, RUST_FN))
+    assert fingerprint(inlined, "rust") not in db.seen_code
+    assert fingerprint(commented, "rust") in db.seen_code
+
+
+def test_fingerprint_keeps_python_indentation():
+    assert fingerprint(LOOP) != fingerprint(LOOP.replace("    y = x", "y = x"))
+    assert fingerprint(LOOP) == fingerprint(LOOP.replace("x += i", "x  +=  i  ") + "\n# done\n")
+
+
+def test_attempt_history_says_why_an_attempt_scored_zero():
+    db = Database(n_islands=1)
+    db.add(mk(0, CODE))
+    attempts = {0: [{"step": 1, "parent": 0, "status": "ok", "idea": "ring buffer",
+                     "delta": -22.5, "gained": [], "lost": [],
+                     "reason": "compile error: mismatched types"}]}
+    assert ("ring buffer -> -22.5000, invalid: compile error: mismatched types"
+            in attempt_history(db, db.all[0], attempts))
+
+
+# Valid up to x = 1; above that the program scores 0 and the evaluator says why.
+LIMIT_EVALUATE = """import re
+def evaluate(path):
+    x = float(re.search(r"x = ([0-9.]+)", open(path).read()).group(1))
+    ok = x <= 1.0
+    return {"score": x if ok else 0.0, "valid": ok,
+            "reason": "ok" if ok else f"x = {x} is over the limit"}
+"""
+
+
+def toy_args(tmp_path, evaluate=TOY_EVALUATE, **changes):
+    (tmp_path / "initial.py").write_text(TOY_INITIAL)
+    (tmp_path / "evaluate.py").write_text(evaluate)
+    return SimpleNamespace(**{**dict(problem=str(tmp_path), mock=True, iterations=12, workers=4,
+                                     islands=2, migrate_every=5, timeout=30, confirm=1,
+                                     history=10), **changes})
+
+
+def read_jsonl(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_ledger_records_the_evaluators_reason_for_an_invalid_program(tmp_path):
+    random.seed(0)
+    out = asyncio.run(evolve.main(toy_args(tmp_path, LIMIT_EVALUATE)))
+    ok = [r for r in read_jsonl(out / "ledger.jsonl") if r["status"] == "ok"]
+    invalid = [r for r in ok if r["score"] == 0]
+    assert invalid and all("is over the limit" in r["reason"] for r in invalid)
+    assert all("reason" not in r for r in ok if r["score"] > 0)
+
+
+def test_island_seeds_share_attempts_on_the_same_code():
+    db = Database(n_islands=2)
+    for island in range(2):
+        db.add(Program(island, CODE, 1.0, {}, None, island, 0))
+    attempts = {0: [{"step": 0, "parent": 0, "status": "failed", "idea": "tried on island 0"}]}
+    assert "tried on island 0" in attempt_history(db, db.all[1], attempts)
+
+
+def test_resume_restores_the_islands_as_they_were(tmp_path, monkeypatch):
+    made = []
+
+    class Spy(Database):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            made.append(self)
+
+    monkeypatch.setattr(evolve, "Database", Spy)
+    args = toy_args(tmp_path, iterations=20, islands=3, migrate_every=3)
+    random.seed(3)
+    out = asyncio.run(evolve.main(args))
+    before = [[p.id for p in isl] for isl in made[-1].islands]
+    assert len({i for isl in before for i in isl}) < sum(map(len, before))   # some migrated
+
+    # other settings on the command line do not change how the run is rebuilt
+    asyncio.run(evolve.main(SimpleNamespace(**{**vars(args), "resume": str(out), "iterations": 0,
+                                               "islands": 2, "migrate_every": 7})))
+    assert [[p.id for p in isl] for isl in made[-1].islands] == before
+
+
+def test_resume_drops_a_line_cut_off_by_a_crash(tmp_path):
+    args = toy_args(tmp_path, iterations=6)
+    random.seed(1)
+    out = asyncio.run(evolve.main(args))
+    with open(out / "ledger.jsonl", "a") as f:
+        f.write('{"step": 99, "parent": 0, "sta')
+    with open(out / "programs.jsonl", "a") as f:
+        f.write('{"id": 99, "code": "x = ')
+
+    asyncio.run(evolve.main(SimpleNamespace(**{**vars(args), "resume": str(out),
+                                               "iterations": 4})))
+    assert sorted(r["step"] for r in read_jsonl(out / "ledger.jsonl")) == list(range(10))
+    assert all("code" in p for p in read_jsonl(out / "programs.jsonl"))

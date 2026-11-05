@@ -15,7 +15,8 @@ A problem folder needs:
 
 Each run writes runs/<time>/ledger.jsonl (one line per proposal: status, score delta,
 tasks gained and lost, size change, the proposer's stated idea, tokens), programs.jsonl
-(every program kept, with code; --resume <run_dir> continues a run from it) and
+(every program kept, with code; --resume <run_dir> continues a run from it), run.json
+(island count and migration interval, which a resumed run keeps) and
 lineage.md (the winner's version history), so you can tell real gains from growth.
 The proposer is shown the last --history attempts on its parent's lineage and the lines
 removed earlier, so it does not retry or re-add what the run already tried (0 = off).
@@ -37,26 +38,39 @@ class Program:
     generation: int
 
 
-def fingerprint(code: str) -> str:
-    """Code with comment-only lines and all whitespace removed: two programs that differ
-    only in formatting or comments count as the same program."""
-    lines = [ln for ln in code.splitlines() if not ln.strip().startswith(("#", "//"))]
-    return "".join("".join(ln.split()) for ln in lines)
+COMMENT = {"python": "#", "rust": "//"}      # what starts a comment-only line
+
+
+def fingerprint(code: str, lang: str = "python") -> str:
+    """Code with comment-only lines, blank lines and spacing removed: two programs that
+    differ only in formatting or comments count as the same program. What can change the
+    program is kept: Python's indentation, and Rust's `#[...]` lines, which are attributes.
+    A language without an entry in COMMENT keeps its comment lines: calling two different
+    programs the same throws one away, missing a duplicate only costs an evaluation."""
+    prefix, out = COMMENT.get(lang), []
+    for ln in code.splitlines():
+        body = "".join(ln.split())
+        if not body or (prefix and body.startswith(prefix)):
+            continue
+        indent = ln[:len(ln) - len(ln.lstrip())] if lang == "python" else ""
+        out.append(indent + body)
+    return "\n".join(out)
 
 
 class Database:
     """Islands model: separate sub-populations that evolve mostly independently,
     with occasional migration of the best program. Keeps diversity."""
 
-    def __init__(self, n_islands=4, island_size=20):
+    def __init__(self, n_islands=4, island_size=20, lang="python"):
         self.islands = [[] for _ in range(n_islands)]
         self.island_size = island_size
+        self.lang = lang
         self.all: list[Program] = []
         self.seen_code: set[str] = set()     # fingerprints of every program tried
 
     def add(self, p: Program):
         self.all.append(p)
-        self.seen_code.add(fingerprint(p.code))
+        self.seen_code.add(fingerprint(p.code, self.lang))
         isl = self.islands[p.island]
         isl.append(p)
         isl.sort(key=lambda x: x.score, reverse=True)
@@ -328,7 +342,8 @@ def lineage_table(chain: list[Program], notes: dict) -> str:
     return "\n".join(rows) + "\n"
 
 
-OUTCOME = {"failed": "failed evaluation", "bad_diff": "edit did not apply",
+OUTCOME = {"failed": "failed evaluation (crashed, timed out, or did not pass the quick check)",
+           "bad_diff": "edit did not apply",
            "dup": "duplicate of a program already tried"}
 
 
@@ -346,14 +361,19 @@ def removed_lines(chain: list[Program], limit=8) -> list[str]:
 def attempt_history(db: Database, parent: Program, attempts: dict, limit=10) -> str:
     """What the loop remembers about this lineage, for the proposer: the most recent
     proposals on the parent and its ancestors with their outcome, and lines removed
-    earlier. Only this lineage, capped, so it cannot crowd out the program itself."""
+    earlier. Only this lineage, capped, so it cannot crowd out the program itself.
+    Programs with the same code share their attempts: every island starts from its own
+    copy of the initial program, and what one island tried on it the others should know."""
     chain = lineage(db, parent)
-    recs = sorted((r for p in chain for r in attempts.get(p.id, [])),
+    codes = {p.code for p in chain}
+    recs = sorted((r for p in db.all if p.code in codes for r in attempts.get(p.id, [])),
                   key=lambda r: r["step"], reverse=True)[:limit]
     lines = []
     for r in recs:
         if r["status"] == "ok":
             out = f"{r['delta']:+.4f}"
+            if r.get("reason"):                  # scored, but the evaluator rejected it
+                out += f", invalid: {r['reason']}"
             if r.get("gained") or r.get("lost"):
                 out += f" (gained {', '.join(r['gained'])}; lost {', '.join(r['lost'])})"
         else:
@@ -368,6 +388,16 @@ def attempt_history(db: Database, parent: Program, attempts: dict, limit=10) -> 
                      + "\n".join(f"- {ln}" for ln in gone))
     return "\n\n".join(parts)
 
+
+def read_jsonl(path: Path) -> list[dict]:
+    """Records of a run file. Each is written as one line, so a crash can only cut the
+    last one short: drop it, and trim the file so later appends start on a clean line."""
+    text = path.read_text()
+    whole = text[:text.rfind("\n") + 1]
+    if whole != text:
+        path.write_text(whole)
+    return [json.loads(line) for line in whole.splitlines()]
+
 # ---------------------------------------------------------------- 6. the async loop
 
 async def main(args):
@@ -381,23 +411,34 @@ async def main(args):
     lang = LANGUAGES.get(suffix, suffix.lstrip("."))
 
     llm = MockLLM() if args.mock else LLM()
-    db = Database(n_islands=args.islands)
     notes = {}                                   # program id -> its ledger record
     attempts = {}                                # parent id -> every proposal made on it
     start = 0                                    # first step number of this session
+    added = 0                                    # programs added after the initial ones
+    # The shape of the population. A resumed run keeps its own: replaying it with other
+    # values would rebuild different islands.
+    shape = {"islands": args.islands, "migrate_every": args.migrate_every}
     resume = getattr(args, "resume", None)
     if resume:                                   # continue a run from its own files
         out_dir = Path(resume)
-        for line in (out_dir / "programs.jsonl").read_text().splitlines():
-            db.add(Program(**json.loads(line)))
-        for line in (out_dir / "ledger.jsonl").read_text().splitlines():
-            rec = json.loads(line)
+        if (out_dir / "run.json").exists():
+            shape = json.loads((out_dir / "run.json").read_text())
+        db = Database(n_islands=shape["islands"], lang=lang)
+        for line in read_jsonl(out_dir / "programs.jsonl"):
+            p = Program(**line)                  # replay in the order they were added,
+            db.add(p)                            # migrating where the run did
+            added += p.parent_id is not None
+            if p.parent_id is not None and added % shape["migrate_every"] == 0:
+                db.migrate()
+        for rec in read_jsonl(out_dir / "ledger.jsonl"):
             attempts.setdefault(rec["parent"], []).append(rec)
             if rec["status"] == "ok":
                 notes[rec["id"]] = rec
             start = max(start, rec["step"] + 1)
-        print(f"resumed {len(db.all)} programs, best {db.best().score:.4f}")
+        print(f"resumed {len(db.all)} programs on {shape['islands']} islands, "
+              f"best {db.best().score:.4f}")
     else:
+        db = Database(n_islands=shape["islands"], lang=lang)
         out_dir = pdir / "runs" / time.strftime("%Y%m%d-%H%M%S")
         out_dir.mkdir(parents=True)
         m = await evaluate(evaluator, init_code, args.timeout, suffix)
@@ -405,13 +446,13 @@ async def main(args):
             m, _ = await confirmed(evaluator, init_code, args.timeout, suffix, m, args.confirm)
         if m is None:
             sys.exit("Initial program fails evaluation; fix it first.")
-        for i in range(args.islands):             # seed every island
+        (out_dir / "run.json").write_text(json.dumps(shape) + "\n")
+        for i in range(shape["islands"]):         # seed every island
             db.add(Program(len(db.all), init_code, m["score"], m, None, i, 0))
         print(f"initial score {m['score']:.4f}")
 
     stats = {"done": 0, "bad_diff": 0, "dup": 0, "failed": 0, "improved": 0, "confirmed": 0,
              "in_tokens": 0, "out_tokens": 0}
-    added = sum(1 for p in db.all if p.parent_id is not None)
     history_n = getattr(args, "history", 10)
     ledger = open(out_dir / "ledger.jsonl", "a")
     programs = open(out_dir / "programs.jsonl", "a")
@@ -437,7 +478,7 @@ async def main(args):
     async def one_step(step):
         nonlocal added
         async with sem:
-            island = step % args.islands
+            island = step % shape["islands"]
             parent, insp = db.sample(island)
             history = attempt_history(db, parent, attempts, history_n) if history_n else ""
             try:
@@ -456,7 +497,7 @@ async def main(args):
                 stats["bad_diff"] += 1
                 remember({**rec, "status": "bad_diff"})
                 return
-            fp = fingerprint(child)
+            fp = fingerprint(child, lang)
             if fp in db.seen_code:               # cache: skip duplicates
                 stats["dup"] += 1
                 remember({**rec, "status": "dup"})
@@ -489,6 +530,8 @@ async def main(args):
                        "size": block_size(child),
                        "size_delta": block_size(child) - block_size(parent.code),
                        "new_best": p.score > best_before}
+                if metrics.get("valid") is False and metrics.get("reason"):
+                    rec["reason"] = str(metrics["reason"])[:200]     # why it scored nothing
                 notes[p.id] = rec
                 remember(rec)
                 if p.score > best_before:
@@ -497,7 +540,7 @@ async def main(args):
                           f"(gen {p.generation}, island {island}, size {rec['size_delta']:+d}"
                           f", gained {rec['gained']}, lost {rec['lost']})")
                     (out_dir / f"best{suffix}").write_text(p.code)
-                if added % args.migrate_every == 0:
+                if added % shape["migrate_every"] == 0:
                     db.migrate()
 
     try:

@@ -98,6 +98,26 @@ Not done: semantic novelty rejection (embedding distance), a distilled insights 
 updated by code every K evaluations, and any measurement of whether the history helps.
 That measurement needs real API runs with several seeds per setting.
 
+Fixed after review of the above, each with a test:
+- The fingerprint treated every line starting with `#` as a comment, so a Rust edit that
+  only added `#[inline(always)]` was discarded as a duplicate, and it dropped indentation,
+  so moving a Python line out of a loop was too. It now takes the language.
+- The history said that an attempt scored nothing but not why. The evaluator's `reason`
+  is now in the ledger and in the prompt when it reports `valid: false`.
+- Each island's copy of the initial program has its own id, so islands could not see each
+  other's first attempts. Programs with the same code now share their attempts.
+- Resume lost every migrated program, failed if `--islands` was smaller than the run's,
+  and failed on a ledger line cut off by a crash. Migrations are replayed, `run.json`
+  holds the island count and migration interval, and a cut-off last line is dropped.
+
+Still open:
+- `idea_repeat` in `scripts/ledger_stats.py` only matches identical wording. On the first
+  real feed arbiter run it reports 0%, although one idea was proposed three times on the
+  same parent. Do not use it to judge the history until it compares meaning.
+- The first `--workers` proposals of a run start before any result exists, so they share
+  no history whatever the setting.
+- Programs that failed evaluation are not saved, so a resumed run can evaluate one again.
+
 ## Not fixed: worth doing before real runs
 1. **No checkpoint or resume.** *Fixed 2026-11-05, see below.* `history.jsonl` is written only at the end and omits
    code (`ledger.jsonl` is written as the run goes, but also has no code). A crash after

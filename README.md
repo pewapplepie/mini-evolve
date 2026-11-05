@@ -36,6 +36,8 @@ Each run saves to `examples/<problem>/runs/<timestamp>/` (git-ignored):
 - `programs.jsonl` – every program kept, with code, written as it is added. It is the
   checkpoint: `--resume examples/<problem>/runs/<timestamp>` continues a run from it,
   appending to the same files.
+- `run.json` – the island count and migration interval the run started with. A resumed
+  run uses these, not the command line, so its islands are rebuilt exactly as they were.
 - `lineage.md` – the winner's version history, root first, as a table.
 
 Use the ledger to tell real gains from growth: an edit that gains no task while the
@@ -44,11 +46,14 @@ code grows is a candidate for removal.
 ## Memory for the proposer
 
 The ledger is also read back during the run. Each prompt carries the last `--history`
-proposals made on the parent's lineage, with their outcome (score delta, failed, did not
-apply, duplicate), and the lines earlier generations removed, so the proposer does not
-retry or re-add what the run already tried. Duplicates are detected on a fingerprint that
-ignores formatting and comments, and a child is claimed as seen before its evaluation so
-two workers cannot evaluate the same program. `--history 0` turns the section off.
+proposals made on the parent's lineage, with their outcome (score delta, the evaluator's
+reason when it rejected the program, failed, did not apply, duplicate), and the lines
+earlier generations removed, so the proposer does not retry or re-add what the run already
+tried. Islands share what was tried on the initial program, which they all start from.
+Duplicates are detected on a fingerprint that ignores comments and spacing but keeps
+Python's indentation and Rust's `#[...]` attributes, and a child is claimed as seen before
+its evaluation so two workers cannot evaluate the same program. `--history 0` turns the
+section off.
 
 Whether this memory earns its tokens is an experiment, not an assumption. Run the same
 problem with `--history 0` and `--history 10`, the same `--seed` and budget, several seeds
