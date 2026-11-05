@@ -56,6 +56,26 @@ roles (2510.04618). Apply this to any memory file the proposer or worker maintai
 Good memory is short, load-bearing and split: facts always loaded, procedures loaded on
 demand.
 
+**Gate what enters the context.** Meta's MemoProAgent (2610.22671) is the clearest published
+case that the read step, not the store, is where memory systems fail. Its benchmark pairs a
+year of distractor-rich personal memory, about 618K tokens per user, with human-verified
+moments when an assistant should speak, and scores content and timing jointly. A controlled
+ablation locates the loss:
+
+| GPT-5.3-Chat on MemoProBench | Strict accuracy |
+|---|---|
+| Relevant memory handed over at the right moment (oracle) | 96% |
+| Same evidence, model chooses the timing | 38% |
+| Retrieval replaces the oracle | 15% |
+| Their harness, no training: graph store plus a gate that abstains unless a memory justifies acting | 38% |
+| Same harness on Qwen3.8-27B, no training | 37.5% |
+| After a lightweight RL stage on Qwen | 42.4% |
+
+The gate is middleware in the AHE sense: a component between retrieval and context that
+decides include or abstain, with abstention the default. The same harness lifts a 27B open
+model and a frontier model to the same level, so the limit is the memory machinery, not
+model capability, which is the regime where frozen-model search is the right lever.
+
 ## Reading a memory, mechanically
 
 Picture every token as an arrow in a space with thousands of dimensions. A memory file is
@@ -138,12 +158,18 @@ exact, temporary store every session.
   held-out evaluation, or treat memory contents as genome and score them like code.
 - **Memory is an injection surface.** Anything written into memory steers future behaviour
   (2604.16548). Keep the worker's memory separate from hidden tests and from the proposer.
+- **Gate the worker's memory.** Retrieve candidate lessons from `memory/lessons.md`, then a
+  gate decides include or abstain before anything enters context, as in MemoProAgent
+  (2610.22671). Let evolution edit the gate's rule, and read its false positives off the
+  ledger's "tasks lost". Put an oracle-versus-retrieval ablation in the scorecard: run the
+  worker with the relevant lesson injected directly, then with retrieval; the gap is how
+  much of a memory gain is retrieval-limited.
 - **Distill the ledger.** `ledger.jsonl` is already episodic memory for the loop. The step
   the literature adds is distillation: turn many entries into a few lines the proposer reads
   (ReasoningBank, MemoHarness), rather than showing raw history. Show each parent's deletion
   history to curb the re-adding cycle EvoTrace measured (2605.20086).
 
-## Five papers, in order
+## Six papers, in order
 
 1. **ReasoningBank** (2509.25140) for what to store: self-judged strategies, with contrast
    across attempts.
@@ -151,3 +177,5 @@ exact, temporary store every session.
 3. **SWE-Exp** (2507.23361) for a coding-specific memory schema.
 4. **MemoryAgentBench** (2507.05257) for how to test memory, including selective forgetting.
 5. **Anthropic memory tool and context-management docs** for the production pattern.
+6. **MemoProAgent** (2610.22671) for the gate pattern and the oracle-versus-retrieval
+   ablation that shows where memory gains are lost.

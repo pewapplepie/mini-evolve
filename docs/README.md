@@ -43,7 +43,8 @@ Written for a developer who knows ML basics and wants the mental model, not a su
   2610.22466, Rethinking the Evaluation of Harness Evolution 2607.12227, the Arctic-SWE task
   audit (Snowflake blog), Rust-SWE-bench 2602.22764.
 - **Memory for the worker agent**: ReasoningBank 2509.25140, Agentic Context Engineering
-  2510.04618, SWE-Exp 2507.23361, MemoryAgentBench 2507.05257, Anthropic memory tool docs;
+  2510.04618, SWE-Exp 2507.23361, MemoryAgentBench 2507.05257, MemoProAgent 2610.22671,
+  Anthropic memory tool docs;
   `primer/04`.
 - **Deciding whether to move to RL**: GEPA 2507.19457, Naive Prompt Optimization
   2608.27266, WHALE 2609.00196, Arctic-SWE 2610.24914, the agentic RL survey 2509.02547;

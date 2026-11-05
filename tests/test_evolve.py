@@ -4,7 +4,8 @@ import random
 from types import SimpleNamespace
 
 import evolve
-from evolve import Database, Program, apply_diffs, block_size, flips, idea_of
+from evolve import (Database, Program, apply_diffs, attempt_history, block_size,
+                    build_prompt, fingerprint, flips, idea_of, removed_lines)
 
 CODE = """import math
 # EVOLVE-BLOCK-START
@@ -224,7 +225,7 @@ def lucky_run(tmp_path, confirm):
 
     def read(name):
         return [json.loads(line) for line in (out / name).read_text().splitlines()]
-    return read("history.jsonl"), read("ledger.jsonl")
+    return read("programs.jsonl"), read("ledger.jsonl")
 
 
 def test_one_lucky_measurement_is_crowned_without_confirmation(tmp_path):
@@ -238,3 +239,82 @@ def test_confirmation_remeasures_a_would_be_best(tmp_path):
     confirmed = [r for r in ledger if "scores" in r]
     assert confirmed and all(len(r["scores"]) == 3 for r in confirmed)
     assert all(r["score"] == sorted(r["scores"])[1] for r in confirmed)    # the median
+
+
+# ---------------------------------------------------------------- memory for the proposer
+
+def mk(pid, code, parent=None, gen=0, score=1.0):
+    return Program(pid, code, score, {}, parent, 0, gen)
+
+
+def test_fingerprint_ignores_formatting_and_comments():
+    assert fingerprint("x = 1.0\n# note\ny=2.0\n") == fingerprint("x=1.0\n\ny = 2.0   // c\n"
+                                                                    .replace("// c", ""))
+    assert fingerprint("x = 1.0") != fingerprint("x = 1.5")
+    db = Database(n_islands=1)
+    db.add(mk(0, CODE))
+    assert fingerprint(CODE.replace("x = 1.0", "x  =  1.0\n# same")) in db.seen_code
+
+
+def test_removed_lines_lists_what_the_lineage_dropped():
+    root = mk(0, CODE)
+    child = mk(1, CODE.replace("y = 2.0\n", ""), parent=0, gen=1)
+    grandchild = mk(2, child.code.replace("x = 1.0", "x = 3.0"), parent=1, gen=2)
+    assert removed_lines([root, child, grandchild]) == ["x = 1.0", "y = 2.0"]
+    assert removed_lines([root, child, grandchild], limit=1) == ["x = 1.0"]
+    assert removed_lines([root]) == []
+
+
+def test_attempt_history_covers_only_the_lineage_most_recent_first():
+    db = Database(n_islands=1)
+    root, child = mk(0, CODE), mk(1, CODE.replace("y = 2.0\n", ""), parent=0, gen=1)
+    other = mk(5, CODE.replace("x = 1.0", "x = 9.0"), parent=0, gen=1)
+    for p in (root, child, other):
+        db.add(p)
+    attempts = {0: [{"step": 1, "parent": 0, "status": "ok", "idea": "drop y", "delta": 0.5,
+                     "gained": ["big"], "lost": []}],
+                1: [{"step": 2, "parent": 1, "status": "bad_diff", "idea": "try z"},
+                    {"step": 3, "parent": 1, "status": "dup", "idea": "set x to 1"}],
+                5: [{"step": 4, "parent": 5, "status": "failed", "idea": "unrelated branch"}]}
+    text = attempt_history(db, child, attempts)
+    assert text.index("set x to 1") < text.index("try z") < text.index("drop y")
+    assert "unrelated branch" not in text
+    assert "edit did not apply" in text and "+0.5000 (gained big; lost )" in text
+    assert "Removed earlier" in text and "- y = 2.0" in text
+    assert attempt_history(db, child, attempts, limit=1).count("- on program") == 1
+    assert attempt_history(db, root, {}) == ""               # nothing tried, nothing removed
+
+
+def test_prompt_puts_history_before_the_current_program():
+    parent = mk(0, CODE)
+    with_history = build_prompt("", parent, [], "python", "## Attempts\n- on program 0: x")
+    assert with_history.index("## Attempts") < with_history.index("## Current program")
+    assert build_prompt("", parent, [], "python", "") == build_prompt("", parent, [])
+
+
+def test_mock_run_logs_every_proposal_and_resumes(tmp_path):
+    (tmp_path / "initial.py").write_text(TOY_INITIAL)
+    (tmp_path / "evaluate.py").write_text(TOY_EVALUATE)
+    args = SimpleNamespace(problem=str(tmp_path), mock=True, iterations=8, workers=4,
+                           islands=2, migrate_every=5, timeout=30, confirm=1, history=10)
+    random.seed(1)
+    out = asyncio.run(evolve.main(args))
+
+    def read(name):
+        return [json.loads(line) for line in (out / name).read_text().splitlines()]
+    ledger, programs = read("ledger.jsonl"), read("programs.jsonl")
+    assert len(ledger) == 8                                  # one line per proposal
+    assert {r["status"] for r in ledger} <= {"ok", "failed", "bad_diff", "dup"}
+    assert all("code" in p for p in programs) and len(programs) >= 2
+    assert not (out / "history.jsonl").exists()
+
+    random.seed(2)
+    again = asyncio.run(evolve.main(SimpleNamespace(**{**vars(args), "resume": str(out),
+                                                       "iterations": 6})))
+    assert again == out
+    ledger2, programs2 = read("ledger.jsonl"), read("programs.jsonl")
+    assert len(ledger2) == 14 and len(programs2) >= len(programs)
+    assert sorted(r["step"] for r in ledger2) == list(range(14))      # steps continue
+    ids = [p["id"] for p in programs2]
+    assert ids == sorted(ids) and len(set(ids)) == len(ids)          # ids keep growing
+    assert (out / "best.py").exists() and (out / "lineage.md").exists()

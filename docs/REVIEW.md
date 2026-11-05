@@ -78,12 +78,32 @@ measurement. Two causes, two fixes:
 Still open from that run: every island found the same first improvement, and later
 proposals repeated earlier ones because the prompt has no record of what was tried.
 
+### Memory for the proposer (2026-11-05)
+The loop kept a ledger but never read it, so the proposer saw where the population was
+and not where it had been. Changes, each with a test in `tests/test_evolve.py`:
+- Every proposal is now in the ledger, including edits that did not apply and duplicates,
+  so their tokens are accounted for.
+- The prompt carries the last `--history` proposals on the parent's lineage with their
+  outcome, and the lines earlier generations removed (EvoTrace found about 30% of added
+  lines re-add deleted code). Only this lineage, capped, placed before the current program.
+  `--history 0` disables it so runs can be compared.
+- Duplicates are detected on a fingerprint that ignores formatting and comments, and a
+  child is claimed as seen before evaluation, which closes the race in gap 2 above.
+- `programs.jsonl` is written as programs are added, with code, replacing the end-of-run
+  `history.jsonl`; `--resume <run_dir>` rebuilds the population, the attempt history and
+  the step counter from it and appends to the same files. This closes gap 1 above.
+- `scripts/ledger_stats.py` summarises runs so `--history 0` and `--history 10` can be
+  compared on repeated ideas, re-added lines, new bests and tokens.
+Not done: semantic novelty rejection (embedding distance), a distilled insights block
+updated by code every K evaluations, and any measurement of whether the history helps.
+That measurement needs real API runs with several seeds per setting.
+
 ## Not fixed: worth doing before real runs
-1. **No checkpoint or resume.** `history.jsonl` is written only at the end and omits
+1. **No checkpoint or resume.** *Fixed 2026-11-05, see below.* `history.jsonl` is written only at the end and omits
    code (`ledger.jsonl` is written as the run goes, but also has no code). A crash after
    hours loses the population. Write each program (with code) as it
    is added, and add `--resume <run_dir>`.
-2. **Duplicate check races.** Two workers can generate the same child concurrently;
+2. **Duplicate check races.** *Fixed 2026-11-05, see below.* Two workers can generate the same child concurrently;
    both get evaluated. Cheap for circle packing, expensive for agent evaluation. Add the
    code to `seen_code` before evaluating.
 3. **No cost budget.** Tokens per call are now logged in `ledger.jsonl` and totalled

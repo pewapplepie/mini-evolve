@@ -20,7 +20,8 @@ market data, streaming pipelines.
 
 ## Not yet implemented
 - MAP-Elites diversity bins, meta-prompt evolution, multi-objective scores, full-file rewrites.
-- Novelty rejection / bandit LLM selection (ideas from ShinkaEvolve).
+- Semantic novelty rejection / bandit LLM selection (ideas from ShinkaEvolve). Exact and
+  formatting-level duplicates are rejected; the proposer sees its lineage's attempt history.
 - Real sandbox (currently subprocess + timeout only) — needed before evolving agents that run code.
 
 ## Key decisions / understanding reached

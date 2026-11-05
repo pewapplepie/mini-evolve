@@ -30,14 +30,35 @@ Requires [uv](https://docs.astral.sh/uv/) (Python 3.12 is installed automaticall
 Each run saves to `examples/<problem>/runs/<timestamp>/` (git-ignored):
 
 - `best.py` (or `best.rs`, matching the initial program) – best program found.
-- `ledger.jsonl` – one line per evaluated edit, written as it happens: parent, score
-  delta, tasks gained and lost, change in EVOLVE-block size, the proposer's stated
-  idea, model and tokens.
+- `ledger.jsonl` – one line per proposal, written as it happens: status (`ok`, `failed`,
+  `bad_diff`, `dup`), parent, score delta, tasks gained and lost, change in EVOLVE-block
+  size, the proposer's stated idea, model and tokens.
+- `programs.jsonl` – every program kept, with code, written as it is added. It is the
+  checkpoint: `--resume examples/<problem>/runs/<timestamp>` continues a run from it,
+  appending to the same files.
 - `lineage.md` – the winner's version history, root first, as a table.
-- `history.jsonl` – every program kept (without code).
 
 Use the ledger to tell real gains from growth: an edit that gains no task while the
 code grows is a candidate for removal.
+
+## Memory for the proposer
+
+The ledger is also read back during the run. Each prompt carries the last `--history`
+proposals made on the parent's lineage, with their outcome (score delta, failed, did not
+apply, duplicate), and the lines earlier generations removed, so the proposer does not
+retry or re-add what the run already tried. Duplicates are detected on a fingerprint that
+ignores formatting and comments, and a child is claimed as seen before its evaluation so
+two workers cannot evaluate the same program. `--history 0` turns the section off.
+
+Whether this memory earns its tokens is an experiment, not an assumption. Run the same
+problem with `--history 0` and `--history 10`, the same `--seed` and budget, several seeds
+each, and compare:
+
+    uv run python scripts/ledger_stats.py examples/circle_packing/runs/*
+
+It prints, per run, proposals by status, new bests, best score, tokens, how often an idea
+was repeated on the same parent, and what share of added lines re-added code the lineage
+had removed. `--mock` cannot test this: the mock proposer ignores the prompt.
 
 ## Test
 
@@ -77,6 +98,7 @@ can reach.
     docs/READING_LIST.md      cited papers tiered by lab, venue and citations
     reports/, research_notes/ synthesis and verified raw notes
     scripts/litcheck.py       refresh venues, citations and affiliations for arXiv IDs
+    scripts/ledger_stats.py   compare runs: statuses, bests, tokens, repeated ideas, re-added lines
 
 ## The Rust problem
 
