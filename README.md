@@ -7,6 +7,7 @@ The long-term goal is to evolve a coding-agent harness specialised as a Rust dat
 engineer for HFT-style systems (FIX, WebSocket market data, streaming pipelines).
 See [docs/HANDOFF.md](docs/HANDOFF.md) for the plan and [docs/REVIEW.md](docs/REVIEW.md)
 for known issues and the revised order of work.
+[docs/README.md](docs/README.md) maps the rest of the research material.
 
 ## Setup
 
@@ -71,6 +72,11 @@ can reach.
     tests/                    unit tests and evaluator anti-gaming tests
     docs/HANDOFF.md           goals, decisions, evaluator design for the Rust HFT agent
     docs/REVIEW.md            review findings and recommended next steps
+    docs/README.md            map of all research material, with reading paths
+    docs/primer/              concepts: evolution vs RL vs harness, context, memory
+    docs/READING_LIST.md      cited papers tiered by lab, venue and citations
+    reports/, research_notes/ synthesis and verified raw notes
+    scripts/litcheck.py       refresh venues, citations and affiliations for arXiv IDs
 
 ## The Rust problem
 
