@@ -1,14 +1,15 @@
 # The gym: tasks, referee, reward, and three feedback loops
 
-How the planned reinforcement-learning (RL) track fits together: what gets built, where
+How the reinforcement-learning (RL) track fits together: what gets built, where
 the reward comes from, and how feedback flows at three timescales. Companion to `01` (why
 evolution and RL are one loop) and `02` (where each stores the lesson). arXiv IDs refer to
 rows in `docs/READING_LIST.md`.
 
-**Status, 2026-11-13.** Planned, not built. The referee exists for one problem,
-`examples/feed_arbiter/`, and the evolve loop runs today. The task factory, the
-correctness-only check and the environment wrapper do not exist yet. Turn limits and group
-sizes below are plan settings, not measured values.
+**Status, 2026-11-13.** The referee's correctness-only check, the task factory and the
+environment exist for one family, `examples/feed_arbiter/`, with one spec variant. Spec
+variants, calibration and any training run do not exist yet, and the environment has only
+been driven by scripted replies. Turn limits and group sizes below are plan settings, not
+measured values. `docs/GYM_PLAN.md` has the order of work.
 
 ## The one-line version
 
@@ -26,7 +27,7 @@ flowchart TD
         ORACLE["Python oracle<br/>computes the right output"]
         REF["Reference Rust file<br/>agrees with the oracle"]
         MUT["Inject one bug<br/>flip a comparison, drop a check"]
-        VAL{"Validate<br/>bug fails the checks<br/>fix passes the checks<br/>checks reject other bugs"}
+        VAL{"Validate<br/>fix passes the checks<br/>bug fails the checks<br/>a bug that passes meets<br/>a stronger check"}
         SPEC --> ORACLE
         SPEC --> REF
         REF --> MUT --> VAL
@@ -35,12 +36,12 @@ flowchart TD
 
     VAL -- kept --> TRAIN[("Train tasks<br/>some variants")]
     VAL -- kept --> HELD[("Held-out tasks<br/>other variants<br/>never trained on")]
-    VAL -- dropped --> BIN["Discard<br/>equivalent or untestable bugs"]
+    VAL -- dropped --> BIN["Discard<br/>bugs the checks cannot see,<br/>bugs that do not build"]
 
-    REFEREE["REFEREE, exists for the feed arbiter<br/>compile, run in its own process,<br/>judge output against the oracle"]
+    REFEREE["REFEREE<br/>compile, run in its own process,<br/>judge output against the oracle"]
 
     subgraph RL["RL LOOP"]
-        ENV["RL environment<br/>thin wrapper, we build this"]
+        ENV["RL environment<br/>thin wrapper around the referee"]
         POLICY["Policy<br/>small open model, off the shelf"]
         TRAINER["Trainer GRPO<br/>SkyRL, off the shelf"]
         ENV -- "prompt, then feedback text" --> POLICY
@@ -62,9 +63,10 @@ flowchart TD
 
 | Piece | Where it comes from |
 |---|---|
-| Task factory: spec variants, oracle, bug injection, validation | we build it |
-| Referee | exists for the feed arbiter; needs a correctness-only mode |
-| RL environment | we build it, a thin wrapper around the referee |
+| Task factory: bug injection and validation | `gym/mutate.py`, `gym/validate.py`, `gym/build.py` |
+| Spec variants, each with its own oracle and reference | not built yet |
+| Referee | `check()` in each family's `evaluate.py`; exists for the feed arbiter |
+| RL environment | `gym/env.py`, a thin wrapper around the referee |
 | Trainer and inference engine | SkyRL and vLLM, off the shelf |
 | Policy | a small open model, off the shelf |
 | GPU | rented |
@@ -80,10 +82,11 @@ that computes the right output for workloads the candidate never sees.
 
 Every bug injected into one reference file has the same correct answer: that file. A policy
 can learn to emit it whatever the bug is, and it will then also "solve" held-out bugs in
-the same file. A few hundred bugs in two reference files are two tasks. So the factory
-parameterizes the rules (where sequences start, what happens after a gap, how duplicates
-are treated, how a checksum is formed), produces one oracle and one reference per variant,
-and the split between training and held-out tasks is by whole variant.
+the same file. A few hundred bugs in two reference files are two tasks. So the next step
+is to parameterize the rules (where sequences start, what happens after a gap, how
+duplicates are treated, how a checksum is formed), with one oracle and one reference per
+variant, and to split training and held-out tasks by whole variant. Today there is one
+variant, so today's tasks are for building and testing the machinery, not for training.
 
 ### What validation has to catch
 
@@ -100,11 +103,17 @@ Seven hand-made bugs in the feed-arbiter baseline, run through the existing eval
 | duplicate overwrites the held copy | pass: equivalent, because A and B copies are identical |
 | no check for already-released messages | pass at 40% of baseline speed: output is right, memory leaks |
 
-Two filters follow. A bug the checks do not catch is not a task and is dropped. The reverse
-matters as much: a task whose checks accept a wrong fix rewards the wrong behaviour, and
-Snowflake's audit found that 5,351 of 17,861 "validated" public tasks did (Arctic-SWE,
-2610.24914, and its blog). The cheap test is that each variant's checks must reject every
-other validated bug of that variant.
+Two filters follow. First, a bug becomes a task only if it builds and fails checks the
+reference passes. Second, a bug that passes is not simply dropped. It is either harmless or
+proof that the checks accept wrong programs, and a reward built on such checks pays for
+wrong fixes: Snowflake's audit found that 5,351 of 17,861 "validated" public tasks accepted
+one (Arctic-SWE, 2610.24914, and its blog). So every surviving bug is rerun on larger
+workloads and more seeds. If it fails there, the everyday check is too weak and the build
+stops with an error.
+
+The generator itself, run on the same file on 2026-11-13, made 18 bugs with nine
+operators. 17 are valid tasks, 1 is the missing check for already-released messages from
+the table above, and none exposed a weak check.
 
 ## One episode: where the reward is
 
@@ -162,10 +171,11 @@ Dropping the timing also makes an episode cheap. Measured on a 4-core container:
 | Compile the candidate into the driver | 0.43 s |
 | One launch of one workload | 0.18 s |
 | Full evaluation as the evolve loop runs it | 4 to 11 s |
+| Correctness-only check, as the environment runs it | about 0.5 s |
 
-The full evaluation is slow because it does 20 timed launches behind a lock. A
-correctness check is about a second, so token generation on the GPU is the bottleneck, not
-the compiler. This holds only while a task is one file against a standard-library driver
+The full evaluation is slow because it does 20 timed launches behind a lock. The
+correctness check does one launch per workload on smaller workloads, so token generation
+on the GPU is the bottleneck, not the compiler. This holds only while a task is one file against a standard-library driver
 with simulated transport.
 
 ## Three feedback loops, three timescales

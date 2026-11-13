@@ -1,7 +1,7 @@
 [project]
 name = "mini-evolve"
 version = "0.1.0"
-description = "Minimal AlphaEvolve-style loop: LLM proposes diffs, evaluator scores, island database keeps the best."
+description = "A gym of verified Rust coding tasks with two users: an RL environment and a minimal AlphaEvolve-style loop."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["anthropic>=0.60"]

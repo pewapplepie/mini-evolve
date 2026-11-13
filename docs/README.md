@@ -9,6 +9,7 @@ document; each one states its own verification status.
 | Document | What it is | Read when |
 |---|---|---|
 | `HANDOFF.md` | goal, decisions reached, planned evaluator design, task families | starting any new work |
+| `GYM_PLAN.md` | the plan since 2026-11-13: goal, decisions and their reasons, order of work, what exists | deciding what to build next |
 | `REVIEW.md` | known gaps, fixed exploits, revised order of work | before touching `evolve.py` or the evaluator |
 | `READING_LIST.md` | every cited paper, tiered by lab, venue and citations, per topic | choosing what to read or cite |
 
@@ -22,7 +23,7 @@ Written for a developer who knows ML basics and wants the mental model, not a su
 | `02-three-places-to-store-a-lesson.md` | worked walk-throughs: program (circle packing), weights (GRPO on a FIX task), harness (the planned coding agent); how the harness loop differs from the current one |
 | `03-harness-anatomy-and-context.md` | the agent loop, the four harness component types with Claude Code as example, parameters versus context versus harness files, context-control middleware |
 | `04-agent-memory.md` | kinds of memory, why files beat vector stores for coding agents, writing memory without collapse, and the attention-level mechanics of reading a memory |
-| `05-rl-gym-flow.md` | the planned RL track as three diagrams: task factory, referee and environment; one episode and where the reward is; the three feedback loops; what SkyRL provides |
+| `05-rl-gym-flow.md` | the RL track as three diagrams: task factory, referee and environment; one episode and where the reward is; the three feedback loops; what SkyRL provides |
 
 ## Papers
 
