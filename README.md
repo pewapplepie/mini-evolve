@@ -99,7 +99,7 @@ can reach.
     docs/HANDOFF.md           goals, decisions, evaluator design for the Rust HFT agent
     docs/REVIEW.md            review findings and recommended next steps
     docs/README.md            map of all research material, with reading paths
-    docs/primer/              concepts: evolution vs RL vs harness, context, memory
+    docs/primer/              concepts: evolution vs RL vs harness, context, memory, RL gym
     docs/READING_LIST.md      cited papers tiered by lab, venue and citations
     reports/, research_notes/ synthesis and verified raw notes
     scripts/litcheck.py       refresh venues, citations and affiliations for arXiv IDs

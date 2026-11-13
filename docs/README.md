@@ -22,6 +22,7 @@ Written for a developer who knows ML basics and wants the mental model, not a su
 | `02-three-places-to-store-a-lesson.md` | worked walk-throughs: program (circle packing), weights (GRPO on a FIX task), harness (the planned coding agent); how the harness loop differs from the current one |
 | `03-harness-anatomy-and-context.md` | the agent loop, the four harness component types with Claude Code as example, parameters versus context versus harness files, context-control middleware |
 | `04-agent-memory.md` | kinds of memory, why files beat vector stores for coding agents, writing memory without collapse, and the attention-level mechanics of reading a memory |
+| `05-rl-gym-flow.md` | the planned RL track as three diagrams: task factory, referee and environment; one episode and where the reward is; the three feedback loops; what SkyRL provides |
 
 ## Papers
 
@@ -46,6 +47,9 @@ Written for a developer who knows ML basics and wants the mental model, not a su
   2510.04618, SWE-Exp 2507.23361, MemoryAgentBench 2507.05257, MemoProAgent 2610.22671,
   Anthropic memory tool docs;
   `primer/04`.
+- **The RL gym** (task factory and environment): SWE-smith 2504.21798, R2E-Gym 2504.07164,
+  Self-play SWE-RL 2512.18552, the Arctic-SWE task audit (Snowflake blog), RAGEN 2504.20073,
+  the SkyRL repository's new-environment tutorial; `primer/05`.
 - **Deciding whether to move to RL**: GEPA 2507.19457, Naive Prompt Optimization
   2608.27266, WHALE 2609.00196, Arctic-SWE 2610.24914, the agentic RL survey 2509.02547;
   `primer/01`.
