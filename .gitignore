@@ -11,6 +11,9 @@ __pycache__/
 # Evolution outputs
 examples/*/runs/
 
+# Generated task sets (gym.build); rebuild them, do not commit them
+examples/*/tasks/
+
 # Rust build artifacts
 target/
 

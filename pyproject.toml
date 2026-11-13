@@ -8,6 +8,8 @@ dependencies = ["anthropic>=0.60"]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]
+# The RL environment wrapper (gym/env.py). Light: no GPU, no trainer.
+gym = ["skyrl-gym>=0.4"]
 
 [tool.uv]
 package = false
