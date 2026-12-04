@@ -15,7 +15,10 @@ What keeps the candidate honest:
     fast afterwards does not work
   - the result comes back in a file whose name the candidate cannot learn
 
-This is still a subprocess, not a sandbox: see the Safety note in README.md."""
+This is still a subprocess, not a sandbox: see the Safety note in README.md.
+
+check() is the same judging without the timing: right or wrong, on workloads picked by a
+seed. Bug-fix tasks and RL rewards use it, where a speed score would only add noise."""
 import fcntl, math, os, random, re, shutil, struct, subprocess, tempfile
 from pathlib import Path
 
@@ -31,6 +34,9 @@ PASSES = 12
 LAUNCHES = 5
 BUILD_TIMEOUT, RUN_TIMEOUT = 90, 30
 FLOOR_NS = 0.3                      # per message; anything faster did not do the work
+# check(): smaller workloads, replayed twice (the second replay is what catches a
+# candidate that is right once), one launch each, no timing.
+CHECK_N, CHECK_PASSES, CHECK_TIMEOUT = 4_000, 2, 10
 RECORD = struct.Struct("<QQqIHBB")  # crate/src/types.rs Message, 32 bytes
 LOCK = Path(tempfile.gettempdir()) / "mini-evolve-feed-arbiter.lock"
 
@@ -108,14 +114,14 @@ def _expected(seqs, n):
     return counts, nxt - 1
 
 
-def _judge(data, seqs, records, n):
+def _judge(data, seqs, records, n, want_passes=PASSES):
     """Compare the driver's result file with the reference.
     Returns (ok, reason, fastest pass in nanoseconds per message)."""
     if len(data) < 32:
         return False, "no result", 0.0
     calls, released, passes, passes_agree = struct.unpack_from("<4Q", data)
     body = 32 + 8 * passes
-    if passes != PASSES or calls != len(seqs) or \
+    if passes != want_passes or calls != len(seqs) or \
             len(data) != body + 4 * calls + RECORD.size * released:
         return False, "malformed result", 0.0
 
@@ -148,17 +154,23 @@ def _build(source, work):
     return work / "target" / "release" / "worker", None
 
 
-def _run(worker, seqs, records, n):
-    """Replay one workload through the candidate's process; returns the result file."""
-    workload = struct.pack("<QQ", n, PASSES) + b"".join(records[seq] for seq in seqs)
+def _run(worker, seqs, records, n, passes=PASSES, timed=True):
+    """Replay one workload through the candidate's process; returns the result file.
+    Timed runs go one at a time across workers; untimed ones do not wait for each other."""
+    workload = struct.pack("<QQ", n, passes) + b"".join(records[seq] for seq in seqs)
     fd, result = tempfile.mkstemp(suffix=".bin")
     os.close(fd)
+
+    def launch(timeout):
+        subprocess.run([str(worker), result], input=workload, check=True, timeout=timeout,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        with open(LOCK, "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)    # one timed run at a time across workers
-            subprocess.run([str(worker), result], input=workload, check=True,
-                           timeout=RUN_TIMEOUT, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL)
+        if timed:
+            with open(LOCK, "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                launch(RUN_TIMEOUT)
+        else:
+            launch(CHECK_TIMEOUT)
         return Path(result).read_bytes()
     finally:
         os.unlink(result)
@@ -207,3 +219,65 @@ def evaluate(path):
     score = math.exp(sum(math.log(s) for s in speeds) / len(speeds))
     return {"score": round(score, 3), "valid": True, "reason": "ok",
             "ns_per_message": ns, "tasks": tasks}
+
+# ---------------------------------------------------------------- correctness only
+
+def check_workloads(seed, n=CHECK_N):
+    """The workloads check() uses for one seed: [(name, arrival order, records)].
+    Different seeds give different arrival orders and different message contents."""
+    out = []
+    for i, (name, generate, _seed, _timed) in enumerate(WORKLOADS):
+        rng = random.Random(7919 * seed + i)
+        records = _records(rng, n)
+        out.append((name, generate(rng, n), records))
+    return out
+
+
+def check(path, seeds=(0,), n=CHECK_N):
+    """Is the candidate right? No score: {"passed", "stage", "reason", "tasks"}.
+
+    `stage` says how far it got: "scan" (forbidden word), "build" (did not compile),
+    "run" (wrong output, crash or timeout) or "ok". `tasks` maps each workload to 1.0 if
+    it was right for every seed. `reason` names the first failure of each workload, in
+    the words evaluate() uses.
+
+    Show a solver the result for one seed and decide with others it never sees: a
+    candidate fitted to the workloads it was shown does not pass different ones."""
+    source = Path(path).read_text()
+    tasks = {name: 0.0 for name, *_ in WORKLOADS}
+
+    def verdict(stage, reason):
+        return {"passed": stage == "ok", "stage": stage, "reason": reason[:600], "tasks": tasks}
+
+    word = forbidden(source)
+    if word:
+        return verdict("scan", f"forbidden in candidate code: {word}")
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            worker, why = _build(source, Path(tmp))
+        except subprocess.TimeoutExpired:
+            worker, why = None, "build timed out"
+        if worker is None:
+            return verdict("build", why)
+
+        problems = {}                               # workload -> its first failure
+        for seed in seeds:
+            for name, seqs, records in check_workloads(seed, n):
+                if name in problems:
+                    continue
+                try:
+                    data = _run(worker, seqs, records, n, CHECK_PASSES, timed=False)
+                    ok, why, _ = _judge(data, seqs, records, n, CHECK_PASSES)
+                except subprocess.TimeoutExpired:
+                    # A loop that never ends will not end on the next workload either.
+                    problems[name] = "timed out"
+                    return verdict("run", "; ".join(f"{k}: {v}" for k, v in problems.items()))
+                except (subprocess.SubprocessError, OSError):
+                    ok, why = False, "crashed"
+                if not ok:
+                    problems[name] = why
+    for name in tasks:
+        tasks[name] = 0.0 if name in problems else 1.0
+    if problems:
+        return verdict("run", "; ".join(f"{k}: {v}" for k, v in problems.items()))
+    return verdict("ok", "ok")

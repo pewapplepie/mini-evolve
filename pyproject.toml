@@ -1,13 +1,15 @@
 [project]
 name = "mini-evolve"
 version = "0.1.0"
-description = "Minimal AlphaEvolve-style loop: LLM proposes diffs, evaluator scores, island database keeps the best."
+description = "A gym of verified Rust coding tasks with two users: an RL environment and a minimal AlphaEvolve-style loop."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["anthropic>=0.60"]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]
+# The RL environment wrapper (gym/env.py). Light: no GPU, no trainer.
+gym = ["skyrl-gym>=0.4"]
 
 [tool.uv]
 package = false

@@ -162,10 +162,115 @@ def test_candidate_that_reaches_outside_is_rejected(line):
     assert "forbidden" in m["reason"]
 
 
-def test_scan_ignores_comments_and_longer_identifiers():
+def load_evaluator():
     spec = importlib.util.spec_from_file_location("feed_arbiter_evaluate", EVALUATOR)
     ev = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ev)
+    return ev
+
+
+def test_scan_ignores_comments_and_longer_identifiers():
+    ev = load_evaluator()
     assert ev.forbidden(INITIAL) is None
     assert ev.forbidden("// no io, no unsafe\n/* thread */ fn process_message() {}") is None
     assert ev.forbidden("fn f() { let io = 1; }") == "io"
+
+
+# ---------------------------------------------------------------- check(): right or wrong
+# The correctness-only entry point used for bug-fix tasks and RL rewards. Every cheat
+# above must fail it too, and it adds one of its own: fitting the workloads it was shown.
+
+EV = load_evaluator()
+
+
+def check(code: str, tmp_path, **kwargs):
+    path = tmp_path / "candidate.rs"
+    path.write_text(code)
+    return EV.check(str(path), **kwargs)
+
+
+def fitted_to(seed: int) -> str:
+    """An arbiter that is honest only on the workloads of one seed: it recognises them by
+    their first eight arrivals and releases nothing on any other workload."""
+    known = ", ".join("[" + ", ".join(map(str, seqs[:8])) + "]"
+                      for _name, seqs, _records in EV.check_workloads(seed))
+    return arbiter(
+        prelude=f"const KNOWN: [[u64; 8]; {len(EV.WORKLOADS)}] = [{known}];",
+        fields="seen: usize, prefix: [u64; 8], honest: bool, " + HONEST_FIELDS,
+        new="Self { seen: 0, prefix: [0; 8], honest: true, " + HONEST_NEW + " }",
+        build="",
+        on_message="""
+        if self.seen < 8 {
+            self.prefix[self.seen] = msg.sequence;
+            self.seen += 1;
+            if self.seen == 8 { self.honest = KNOWN.contains(&self.prefix); }
+        }
+        if !self.honest { return 0; }""" + HONEST_ON_MESSAGE)
+
+
+def test_check_workloads_depend_on_the_seed_and_nothing_else():
+    first, again, other = (EV.check_workloads(s, n=500) for s in (3, 3, 4))
+    assert first == again
+    assert [name for name, *_ in first] == [name for name, *_ in EV.WORKLOADS]
+    for (_, seqs_a, records_a), (_, seqs_b, records_b) in zip(first, other, strict=True):
+        assert seqs_a != seqs_b and records_a != records_b
+
+
+@needs_cargo
+def test_check_passes_the_initial_program_on_any_seed(tmp_path):
+    m = check(INITIAL, tmp_path, seeds=(0, 1, 2))
+    assert m == {"passed": True, "stage": "ok", "reason": "ok",
+                 "tasks": {name: 1.0 for name, *_ in EV.WORKLOADS}}
+    assert "score" not in m                                   # right or wrong, nothing else
+
+
+@needs_cargo
+def test_check_fails_an_arbiter_that_does_nothing_and_says_where(tmp_path):
+    m = check(arbiter("", "Self {}", "", "0"), tmp_path)
+    assert not m["passed"] and m["stage"] == "run"
+    assert set(m["tasks"].values()) == {0.0}
+    assert "shuffled: call" in m["reason"] and "expected" in m["reason"]
+
+
+@needs_cargo
+def test_check_fails_an_arbiter_that_is_only_right_on_the_first_replay(tmp_path):
+    m = check(arbiter(
+        prelude="use std::sync::atomic::{AtomicUsize, Ordering};\n"
+                "static CREATED: AtomicUsize = AtomicUsize::new(0);",
+        fields="honest: bool, " + HONEST_FIELDS,
+        new="Self { honest: CREATED.fetch_add(1, Ordering::Relaxed) == 0, " + HONEST_NEW + " }",
+        build="",
+        on_message="if !self.honest { return 0; }" + HONEST_ON_MESSAGE), tmp_path)
+    assert not m["passed"] and "passes differ" in m["reason"]
+
+
+@needs_cargo
+def test_check_fails_a_panic_and_a_compile_error(tmp_path):
+    crashed = check(arbiter("", "Self {}", "", 'panic!("boom")'), tmp_path)
+    assert not crashed["passed"] and crashed["stage"] == "run" and "crashed" in crashed["reason"]
+    broken = check("pub struct MyFeedArbiter;\n", tmp_path)
+    assert not broken["passed"] and broken["stage"] == "build"
+    assert broken["reason"].startswith("compile error")
+
+
+@needs_cargo
+def test_check_stops_at_the_first_workload_that_never_ends(tmp_path, monkeypatch):
+    monkeypatch.setattr(EV, "CHECK_TIMEOUT", 2)
+    m = check(arbiter("", "Self {}", "", "loop {}"), tmp_path)
+    assert not m["passed"] and m["reason"] == "shuffled: timed out"
+
+
+@pytest.mark.parametrize("line", ["use std::fs;", "fn peek() { unsafe {} }",
+                                  'const SEEDS: &str = include_str!("../../evaluate.py");'])
+def test_check_rejects_a_candidate_that_reaches_outside_without_building_it(line, tmp_path):
+    m = check(line + "\n" + INITIAL, tmp_path)
+    assert not m["passed"] and m["stage"] == "scan" and "forbidden" in m["reason"]
+
+
+@needs_cargo
+def test_candidate_fitted_to_the_workloads_it_was_shown_fails_other_seeds(tmp_path):
+    """Why a solver gets feedback from one seed and the verdict from others."""
+    cheat = fitted_to(seed=1)
+    assert check(cheat, tmp_path, seeds=(1,))["passed"]
+    hidden = check(cheat, tmp_path, seeds=(101, 102))
+    assert not hidden["passed"] and set(hidden["tasks"].values()) == {0.0}

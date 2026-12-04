@@ -1,13 +1,25 @@
 # mini-evolve
 
-A minimal AlphaEvolve-style loop: an LLM proposes code diffs, an evaluator scores them,
-an island database keeps the best and most diverse programs.
+A gym for coding agents in one domain: market-data and connectivity code in Rust. It has
+three parts and two users.
 
-The long-term goal is to evolve a coding-agent harness specialised as a Rust data
-engineer for HFT-style systems (FIX, WebSocket market data, streaming pipelines).
-See [docs/HANDOFF.md](docs/HANDOFF.md) for the plan and [docs/REVIEW.md](docs/REVIEW.md)
-for known issues and the revised order of work.
-[docs/README.md](docs/README.md) maps the rest of the research material.
+- **Referees** (`examples/*/evaluate.py`) judge a program in its own process against
+  workloads it never sees.
+- **A task factory** (`gym/`) injects one bug at a time into a correct program and keeps
+  only the bugs the referee catches.
+- **An RL environment** (`gym/env.py`) lets a trainer use both: feedback is text, the
+  reward is pass or fail.
+
+The two users are an RL trainer, which stores what it learns in a model's weights, and
+`evolve.py`, a minimal AlphaEvolve-style loop that keeps the model frozen and stores what
+it learns in a file: an LLM proposes code diffs, an evaluator scores them, an island
+database keeps the best and most diverse programs.
+
+[docs/GYM_PLAN.md](docs/GYM_PLAN.md) has the plan and what exists.
+[docs/HANDOFF.md](docs/HANDOFF.md) has the goal and decisions, [docs/REVIEW.md](docs/REVIEW.md)
+the known issues, and [docs/README.md](docs/README.md) maps the research material. The
+earlier goal, evolving a coding-agent harness for HFT-style Rust work, follows once the
+task suite exists.
 
 ## Setup
 
@@ -42,6 +54,39 @@ Each run saves to `examples/<problem>/runs/<timestamp>/` (git-ignored):
 
 Use the ledger to tell real gains from growth: an edit that gains no task while the
 code grows is a candidate for removal.
+
+## The gym
+
+    # every single-change bug of the reference, validated; needs cargo
+    uv run python -m gym.build examples/feed_arbiter
+
+It writes to `examples/feed_arbiter/tasks/` (git-ignored):
+
+- `tasks.jsonl` – one valid bug per line, with the answer in `description`.
+- `rows.jsonl` – the same tasks as trainer rows: prompt, `env_class`, `reward_spec`,
+  `extra_info`.
+- `report.md` – what happened to every bug, and the yield of each operator.
+
+A bug becomes a task only if it builds and fails checks the reference passes. A bug that
+passes is rerun on larger workloads; if it fails there, the everyday check would reward
+wrong fixes and the build exits with an error. On the feed arbiter today: 18 bugs, 17
+valid, 1 the checks cannot see, none exposing a weak check.
+
+All tasks of one family currently share one correct answer, so they are not yet a
+training set: see the first decision in [docs/GYM_PLAN.md](docs/GYM_PLAN.md).
+
+The environment needs the optional group:
+
+    uv sync --group gym
+
+It follows SkyRL-Gym's interface. A solver replies with SEARCH/REPLACE edits; each reply
+is compiled and run on one seed's workloads and the failure comes back as text; at the
+end the program is judged once on other seeds and that verdict is the whole reward.
+[docs/primer/05-rl-gym-flow.md](docs/primer/05-rl-gym-flow.md) draws the flow.
+
+To add a family, give its `evaluate.py` a `check(path, seeds, n)` that returns
+`{"passed", "stage", "reason", "tasks"}` (see `gym/__init__.py`), with an anti-gaming test
+for every way a wrong program could pass it.
 
 ## Memory for the proposer
 
@@ -94,12 +139,15 @@ can reach.
 
     evolve.py                 the whole loop: database, prompt, LLM, diffs, evaluation
     examples/circle_packing/  26 circles in a unit square (AlphaEvolve ~2.635, baseline 1.82)
-    examples/feed_arbiter/    Rust: merge an A/B market-data feed in order; score is speed
+    examples/feed_arbiter/    Rust: merge an A/B market-data feed in order; evaluate() scores
+                              speed, check() judges right or wrong
+    gym/                      task factory and RL environment: mutate, validate, build, env
     tests/                    unit tests and evaluator anti-gaming tests
     docs/HANDOFF.md           goals, decisions, evaluator design for the Rust HFT agent
+    docs/GYM_PLAN.md          the plan: decisions, order of work, what exists
     docs/REVIEW.md            review findings and recommended next steps
     docs/README.md            map of all research material, with reading paths
-    docs/primer/              concepts: evolution vs RL vs harness, context, memory
+    docs/primer/              concepts: evolution vs RL vs harness, context, memory, RL gym
     docs/READING_LIST.md      cited papers tiered by lab, venue and citations
     reports/, research_notes/ synthesis and verified raw notes
     scripts/litcheck.py       refresh venues, citations and affiliations for arXiv IDs

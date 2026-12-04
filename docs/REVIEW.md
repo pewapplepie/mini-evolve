@@ -118,6 +118,25 @@ Still open:
   no history whatever the setting.
 - Programs that failed evaluation are not saved, so a resumed run can evaluate one again.
 
+### The gym (2026-11-13)
+The project's primary goal moved from harness evolution to building a gym: verified
+bug-fix tasks, a referee, and an RL environment (docs/GYM_PLAN.md). Added, each with tests:
+- `check()` in the feed arbiter evaluator: right or wrong, no timing, workloads picked by
+  a seed. Every cheat the speed evaluator rejects fails it too, and a candidate fitted to
+  the seed it was shown fails other seeds.
+- `gym/`: nine bug operators, two validation filters, a task builder with a per-operator
+  report, and a SkyRL-Gym environment whose feedback comes from one seed and whose reward
+  comes from others.
+A review of the first plan found three of its claims wrong: that cargo builds would
+dominate a rollout (a check is about half a second), that newer GPUs were the risk
+(SkyRL needs CUDA 13 and a recent driver on any card), and that a few hundred bugs in two
+files were a few hundred tasks (they share two correct answers). The second validation
+filter was also first described as "the checks reject the other bugs", which is the
+first filter again when all tasks of a variant share their checks; it is now a rerun of
+every surviving bug on a stronger check.
+Open: one variant only, no sandbox or memory limit around `check()`, no run under a
+trainer. See the open items in docs/GYM_PLAN.md.
+
 ## Not fixed: worth doing before real runs
 1. **No checkpoint or resume.** *Fixed 2026-11-05, see below.* `history.jsonl` is written only at the end and omits
    code (`ledger.jsonl` is written as the run goes, but also has no code). A crash after
@@ -154,6 +173,10 @@ Still open:
    in task crates and allow-list the few tasks where `unsafe` is the point.
 
 ## Suggested order (revised)
+*Superseded on 2026-11-13 by the order of work in docs/GYM_PLAN.md. This list is the order
+for the harness goal, which resumes after the task suite exists. Its first point still
+holds for anything that runs code a model wrote.*
+
 1. Sandbox first (container, no network except the LLM proxy). Everything after this
    runs code written by an LLM.
 2. Three FIX tasks (Logon/Heartbeat, TestRequest, sequence gap) with a scripted
